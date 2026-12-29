@@ -8,6 +8,8 @@
 #endif
 #include <windows.h>
 
+#include <cstdio>
+#include <string>
 #include <vector>
 
 namespace octa::platform {
@@ -42,6 +44,42 @@ std::string absolute_path(const std::string &path)
     const DWORD len = GetFullPathNameA(path.c_str(), needed, buf.data(), nullptr);
     if (len == 0 || len >= needed) return path;
     return std::string(buf.data(), static_cast<std::size_t>(len));
+}
+
+std::string temp_dir()
+{
+    char buf[MAX_PATH];
+    const DWORD len = GetTempPathA(MAX_PATH, buf);
+    if (len == 0 || len >= MAX_PATH) return ".";
+    std::string dir(buf, len);
+    while (!dir.empty() && (dir.back() == '\\' || dir.back() == '/')) {
+        dir.pop_back();
+    }
+    return dir.empty() ? "." : dir;
+}
+
+std::string temp_file_path(const char *prefix, u32 index, const char *ext)
+{
+    std::string name = prefix ? prefix : "octa";
+    name += "_";
+    name += std::to_string(static_cast<unsigned long>(GetCurrentProcessId()));
+    name += "_";
+    name += std::to_string(static_cast<unsigned long>(index));
+    name += (ext && *ext) ? ext : "";
+    return join_path(temp_dir(), name);
+}
+
+bool remove_file(const std::string &path)
+{
+    if (path.empty()) return true;
+    if (std::remove(path.c_str()) == 0) return true;
+    return GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+}
+
+bool copy_file(const std::string &src, const std::string &dst)
+{
+    if (src.empty() || dst.empty()) return false;
+    return CopyFileA(src.c_str(), dst.c_str(), FALSE) != FALSE;
 }
 
 }  // namespace octa::platform

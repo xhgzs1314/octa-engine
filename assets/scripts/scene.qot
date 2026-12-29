@@ -1,12 +1,14 @@
-// OctaEngine M3 scene configuration script (qot)
-// 通过 FFI 调用宿主桥 bin/octa_bridge.dll，把场景配置交给引擎。
+// OctaEngine M5 scene configuration + per-frame callback script (qot)
+// 通过 FFI 调用宿主桥 octa_bridge.dll，把场景配置交给引擎；
+// 模块只定义一个闭包 on_frame_cb，宿主每帧通过 qot_dll_call 调用它（双向逐帧回调）。
 
 var bridge = ffi_load("octa_bridge.dll");
 var set_num = ffi_sym(bridge, "octa_bridge_set_number");
 var set_str = ffi_sym(bridge, "octa_bridge_set_string");
 var bridge_log = ffi_sym(bridge, "octa_bridge_log");
+var get_num = ffi_sym(bridge, "octa_bridge_get_number");
 
-ffi_call_v(bridge_log, ["void", "str"], ["scene.qot: applying M3 scene configuration"]);
+ffi_call_v(bridge_log, ["void", "str"], ["scene.qot: applying M5 scene configuration"]);
 
 // 脚本侧计算派生值，证明配置确实来自脚本而非硬编码
 var window_w = 880.0;
@@ -18,7 +20,7 @@ var fov_deg = 50.0;
 var vignette = 0.65;
 
 ffi_call_v(set_str, ["void", "str", "str"],
-    ["window.title", "OctaEngine M3 - qot Scene (880x560 -> 660x420)"]);
+    ["window.title", "OctaEngine M5 - qot HDR/MSAA (880x560 -> 660x420)"]);
 ffi_call_v(set_num, ["void", "str", "f64"], ["window.width", window_w]);
 ffi_call_v(set_num, ["void", "str", "f64"], ["window.height", window_h]);
 
@@ -40,5 +42,29 @@ ffi_call_v(set_num, ["void", "str", "f64"], ["texture.cells", 5.0]);
 ffi_call_v(set_num, ["void", "str", "f64"], ["render.width", render_w]);
 ffi_call_v(set_num, ["void", "str", "f64"], ["render.height", render_h]);
 ffi_call_v(set_num, ["void", "str", "f64"], ["post.vignette", vignette]);
+
+// M5 新配置键：MSAA 与多效果后处理链
+ffi_call_v(set_num, ["void", "str", "f64"], ["render.msaa", 4.0]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["post.bloom", 0.75]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["post.threshold", 0.85]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["post.exposure", 1.1]);
+
+// 逐帧逻辑：读取宿主写入的 host.frame_index（宿主 → qot），
+// 写入 frame.vignette 覆盖值并返回立方体转速倍率（qot → 宿主）。
+number_t func frame_logic(t, dt) {
+    var fi = ffi_call_v(get_num, ["f64", "str"], ["host.frame_index"]);
+    var vig = vignette - 0.05 * t - 0.001 * fi;
+    if (vig < 0.2) {
+        vig = 0.2;
+    }
+    if (vig > 0.9) {
+        vig = 0.9;
+    }
+    ffi_call_v(set_num, ["void", "str", "f64"], ["frame.vignette", vig]);
+    return 1.0 + 0.25 * t + 0.001 * fi;
+}
+
+// 模块唯一闭包：宿主通过 qot_dll_call(closure index 0) 调用
+var on_frame_cb = func(t, dt) -> frame_logic(t, dt);
 
 output("scene.qot: configuration complete");

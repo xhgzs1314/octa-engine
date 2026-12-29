@@ -19,10 +19,52 @@ struct SceneConfig {
     u32 render_width = 960;
     u32 render_height = 540;
     f32 post_vignette = 0.55f;
+    // M5 可选键（脚本未提供时使用默认值）
+    u32 render_msaa = 4;
+    f32 post_bloom = 0.75f;
+    f32 post_threshold = 0.85f;
+    f32 post_exposure = 1.1f;
 };
 
-// 加载桥 DLL、执行 qot 模块主块、收集并校验场景配置。
-// bridge_path 需与脚本内 ffi_load 路径一致（默认 bin/octa_bridge.dll，相对工作目录）。
+// 每帧回调结果（qot → 宿主）：on_frame(t, dt) 返回值 + frame.vignette 覆盖值
+struct FrameOutput {
+    double cube_speed_multiplier = 1.0;
+    bool has_vignette_override = false;
+    double vignette_override = 0.0;
+    u32 callback_log_count = 0;
+};
+
+// qot 场景运行时：桥 DLL + qot 模块生命周期、逐帧回调、配置热重载。
+// 模块加载前会复制到临时文件，源模块文件不被锁定，运行中可替换/重编后热重载。
+class SceneRuntime {
+public:
+    SceneRuntime();
+    ~SceneRuntime();
+    SceneRuntime(const SceneRuntime &) = delete;
+    SceneRuntime &operator=(const SceneRuntime &) = delete;
+
+    bool load(const char *module_path, const char *bridge_path, SceneConfig &out_config);
+    // 检测源模块变化并尝试热重载；成功返回 true 并写回新配置，失败保留旧模块/旧配置
+    bool reload_if_changed(SceneConfig &out_config);
+    // 宿主 → qot 逐帧回调：写入 host.* 状态，调用模块唯一闭包 on_frame(t, dt)，收集返回值与覆盖键
+    bool invoke_frame(double time_sec, double dt_sec, u32 frame_index, u32 window_width,
+                      u32 window_height, FrameOutput &out);
+    void unload();
+
+    bool loaded() const;
+    u32 reload_count() const { return reload_count_; }
+    u64 frame_callback_count() const { return frame_callback_count_; }
+    const std::string &module_path() const { return module_path_; }
+
+private:
+    struct Impl;
+    Impl *impl_ = nullptr;
+    u32 reload_count_ = 0;
+    u64 frame_callback_count_ = 0;
+    std::string module_path_;
+};
+
+// 兼容旧接口：加载一次配置后卸载模块
 bool load_scene_config(const char *module_path, const char *bridge_path, SceneConfig &out);
 
 }  // namespace octa::script

@@ -1,0 +1,61 @@
+// OctaEngine M5 ALT scene script（用于热重载验证：配置值与 scene.qot 明显不同）
+// 同样只定义一个闭包 on_frame_cb。
+
+var bridge = ffi_load("octa_bridge.dll");
+var set_num = ffi_sym(bridge, "octa_bridge_set_number");
+var set_str = ffi_sym(bridge, "octa_bridge_set_string");
+var bridge_log = ffi_sym(bridge, "octa_bridge_log");
+var get_num = ffi_sym(bridge, "octa_bridge_get_number");
+
+ffi_call_v(bridge_log, ["void", "str"], ["scene_alt.qot: applying ALT hot-reload configuration"]);
+
+var window_w = 880.0;
+var window_h = 560.0;
+var render_scale = 0.75;
+var render_w = window_w * render_scale;
+var render_h = window_h * render_scale;
+var fov_deg = 50.0;
+var vignette = 0.25;
+
+ffi_call_v(set_str, ["void", "str", "str"],
+    ["window.title", "OctaEngine M5 ALT - hot reloaded (880x560 -> 660x420)"]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["window.width", window_w]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["window.height", window_h]);
+
+ffi_call_v(set_num, ["void", "str", "f64"], ["clear.r", 0.10]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["clear.g", 0.06]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["clear.b", 0.12]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["clear.a", 1.0]);
+
+ffi_call_v(set_num, ["void", "str", "f64"], ["camera.eye.x", 2.2]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["camera.eye.y", 1.9]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["camera.eye.z", 3.2]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["camera.target.x", 0.0]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["camera.target.y", -0.05]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["camera.target.z", 0.0]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["camera.fov_deg", fov_deg]);
+
+ffi_call_v(set_num, ["void", "str", "f64"], ["cube.speed", 1.6]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["texture.cells", 8.0]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["render.width", render_w]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["render.height", render_h]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["post.vignette", vignette]);
+
+ffi_call_v(set_num, ["void", "str", "f64"], ["render.msaa", 4.0]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["post.bloom", 0.4]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["post.threshold", 1.0]);
+ffi_call_v(set_num, ["void", "str", "f64"], ["post.exposure", 0.9]);
+
+number_t func frame_logic(t, dt) {
+    var fi = ffi_call_v(get_num, ["f64", "str"], ["host.frame_index"]);
+    var vig = vignette - 0.02 * t;
+    if (vig < 0.1) {
+        vig = 0.1;
+    }
+    ffi_call_v(set_num, ["void", "str", "f64"], ["frame.vignette", vig]);
+    return 2.0 + 0.5 * t + 0.002 * fi;
+}
+
+var on_frame_cb = func(t, dt) -> frame_logic(t, dt);
+
+output("scene_alt.qot: ALT configuration complete");

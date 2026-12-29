@@ -391,6 +391,13 @@ void Window::request_close()
     if (impl_) impl_->should_close = true;
 }
 
+void Window::set_title(const char *title)
+{
+    if (!impl_ || !impl_->hwnd) return;
+    const std::wstring wide = utf8_to_wide(title ? title : "");
+    SetWindowTextW(impl_->hwnd, wide.c_str());
+}
+
 const InputState &Window::input() const
 {
     if (!impl_) {

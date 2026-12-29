@@ -22,6 +22,8 @@ struct GLFunctions {
     void(APIENTRY *Viewport)(GLint, GLint, GLsizei, GLsizei) = nullptr;
     void(APIENTRY *DrawArrays)(GLenum, GLint, GLsizei) = nullptr;
     void(APIENTRY *DrawElements)(GLenum, GLsizei, GLenum, const void *) = nullptr;
+    void(APIENTRY *DrawArraysInstanced)(GLenum, GLint, GLsizei, GLsizei) = nullptr;
+    void(APIENTRY *DrawElementsInstanced)(GLenum, GLsizei, GLenum, const void *, GLsizei) = nullptr;
     GLenum(APIENTRY *GetError)() = nullptr;
     const GLubyte *(APIENTRY *GetString)(GLenum) = nullptr;
     void(APIENTRY *GetIntegerv)(GLenum, GLint *) = nullptr;
@@ -60,15 +62,23 @@ struct GLFunctions {
     void(APIENTRY *EnableVertexAttribArray)(GLuint) = nullptr;
     void(APIENTRY *DisableVertexAttribArray)(GLuint) = nullptr;
     void(APIENTRY *VertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *) = nullptr;
+    void(APIENTRY *VertexAttribIPointer)(GLuint, GLint, GLenum, GLsizei, const void *) = nullptr;
+    void(APIENTRY *VertexAttribDivisor)(GLuint, GLuint) = nullptr;
 
     void(APIENTRY *GenTextures)(GLsizei, GLuint *) = nullptr;
     void(APIENTRY *BindTexture)(GLenum, GLuint) = nullptr;
     void(APIENTRY *DeleteTextures)(GLsizei, const GLuint *) = nullptr;
     void(APIENTRY *ActiveTexture)(GLenum) = nullptr;
     void(APIENTRY *TexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *) = nullptr;
+    void(APIENTRY *CompressedTexImage2D)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *) = nullptr;
     void(APIENTRY *TexParameteri)(GLenum, GLenum, GLint) = nullptr;
     void(APIENTRY *GenerateMipmap)(GLenum) = nullptr;
     void(APIENTRY *PixelStorei)(GLenum, GLint) = nullptr;
+
+    void(APIENTRY *GenSamplers)(GLsizei, GLuint *) = nullptr;
+    void(APIENTRY *BindSampler)(GLuint, GLuint) = nullptr;
+    void(APIENTRY *DeleteSamplers)(GLsizei, const GLuint *) = nullptr;
+    void(APIENTRY *SamplerParameteri)(GLuint, GLenum, GLint) = nullptr;
 
     void(APIENTRY *DrawBuffers)(GLsizei, const GLenum *) = nullptr;
     void(APIENTRY *GenFramebuffers)(GLsizei, GLuint *) = nullptr;
@@ -80,7 +90,9 @@ struct GLFunctions {
     void(APIENTRY *BindRenderbuffer)(GLenum, GLuint) = nullptr;
     void(APIENTRY *DeleteRenderbuffers)(GLsizei, const GLuint *) = nullptr;
     void(APIENTRY *RenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei) = nullptr;
+    void(APIENTRY *RenderbufferStorageMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei) = nullptr;
     void(APIENTRY *FramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint) = nullptr;
+    void(APIENTRY *BlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) = nullptr;
 
     GLint(APIENTRY *GetUniformLocation)(GLuint, const GLchar *) = nullptr;
     GLuint(APIENTRY *GetUniformBlockIndex)(GLuint, const GLchar *) = nullptr;

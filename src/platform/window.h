@@ -34,6 +34,7 @@ public:
     u32 height() const;
     bool should_close() const;
     void request_close();
+    void set_title(const char *title);
 
     // 每帧输入状态（pump_events() 开始时清理瞬态并注入本帧消息）
     const InputState &input() const;

@@ -1,0 +1,1209 @@
+#include "rhi/gl/gl_device.h"
+
+#include "core/log.h"
+#include "rhi/gl/gl_loader.h"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace octa::rhi {
+
+namespace {
+
+bool check_gl_error(const char *where)
+{
+    gl::GLFunctions &api = gl::gl();
+    GLenum err = api.GetError();
+    if (err == GL_NO_ERROR) return true;
+    log(LogLevel::Warn, "OpenGL error 0x%04X during %s", static_cast<unsigned>(err), where);
+    while (api.GetError() != GL_NO_ERROR) {
+    }
+    return false;
+}
+
+std::string trim_log(std::string s)
+{
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) {
+        s.pop_back();
+    }
+    return s;
+}
+
+std::string get_shader_info_log(GLuint shader)
+{
+    gl::GLFunctions &api = gl::gl();
+    GLint len = 0;
+    api.GetShaderiv(shader, GL_INFO_LOG_LENGTH, &len);
+    if (len <= 1) return {};
+    std::vector<GLchar> buf(static_cast<std::size_t>(len) + 1, '\0');
+    GLsizei written = 0;
+    api.GetShaderInfoLog(shader, len, &written, buf.data());
+    std::string s(buf.data(), written > 0 ? static_cast<std::size_t>(written) : 0);
+    return trim_log(std::move(s));
+}
+
+std::string get_program_info_log(GLuint program)
+{
+    gl::GLFunctions &api = gl::gl();
+    GLint len = 0;
+    api.GetProgramiv(program, GL_INFO_LOG_LENGTH, &len);
+    if (len <= 1) return {};
+    std::vector<GLchar> buf(static_cast<std::size_t>(len) + 1, '\0');
+    GLsizei written = 0;
+    api.GetProgramInfoLog(program, len, &written, buf.data());
+    std::string s(buf.data(), written > 0 ? static_cast<std::size_t>(written) : 0);
+    return trim_log(std::move(s));
+}
+
+GLenum to_gl_buffer_target(BufferType type)
+{
+    switch (type) {
+    case BufferType::Index:
+        return GL_ELEMENT_ARRAY_BUFFER;
+    case BufferType::Uniform:
+        return GL_UNIFORM_BUFFER;
+    case BufferType::Vertex:
+    default:
+        return GL_ARRAY_BUFFER;
+    }
+}
+
+GLenum to_gl_buffer_usage(BufferUsage usage)
+{
+    switch (usage) {
+    case BufferUsage::Dynamic:
+        return GL_DYNAMIC_DRAW;
+    case BufferUsage::Stream:
+        return GL_STREAM_DRAW;
+    case BufferUsage::Static:
+    default:
+        return GL_STATIC_DRAW;
+    }
+}
+
+GLenum to_gl_primitive(PrimitiveType type)
+{
+    switch (type) {
+    case PrimitiveType::TriangleStrip:
+        return GL_TRIANGLE_STRIP;
+    case PrimitiveType::Lines:
+        return GL_LINES;
+    case PrimitiveType::Points:
+        return GL_POINTS;
+    case PrimitiveType::Triangles:
+    default:
+        return GL_TRIANGLES;
+    }
+}
+
+GLenum to_gl_index_type(IndexType type)
+{
+    return type == IndexType::U32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+}
+
+GLint to_gl_filter(TextureFilter filter)
+{
+    return filter == TextureFilter::Nearest ? GL_NEAREST : GL_LINEAR;
+}
+
+GLint to_gl_mip_filter(TextureFilter filter)
+{
+    return filter == TextureFilter::Nearest ? GL_NEAREST_MIPMAP_NEAREST : GL_LINEAR_MIPMAP_LINEAR;
+}
+
+GLint to_gl_wrap(TextureWrap wrap)
+{
+    return wrap == TextureWrap::ClampToEdge ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+}
+
+template <typename Slot>
+u32 alloc_slot(std::vector<Slot> &slots, std::vector<u32> &free_indices)
+{
+    if (!free_indices.empty()) {
+        u32 idx = free_indices.back();
+        free_indices.pop_back();
+        return idx + 1;
+    }
+    slots.emplace_back();
+    return static_cast<u32>(slots.size());
+}
+
+template <typename Slot>
+bool slot_alive(const std::vector<Slot> &slots, Handle h)
+{
+    return h != kInvalidHandle && static_cast<std::size_t>(h) <= slots.size() &&
+           slots[h - 1].alive;
+}
+
+class GLDevice final : public Device {
+public:
+    ~GLDevice() override { shutdown(); }
+
+    bool init() override
+    {
+        if (initialized_) return true;
+
+        std::string missing;
+        if (!gl::load_gl_functions(missing)) {
+            log(LogLevel::Error, "failed to load required OpenGL functions: %s", missing.c_str());
+            return false;
+        }
+
+        gl::GLFunctions &api = gl::gl();
+        auto gl_string = [&api](GLenum name) -> const char * {
+            const GLubyte *s = api.GetString(name);
+            return s ? reinterpret_cast<const char *>(s) : "(null)";
+        };
+
+        GLint major = 0;
+        GLint minor = 0;
+        api.GetIntegerv(GL_MAJOR_VERSION, &major);
+        api.GetIntegerv(GL_MINOR_VERSION, &minor);
+        if (major < 3 || (major == 3 && minor < 3)) {
+            log(LogLevel::Error, "OpenGL 3.3 Core required, got %d.%d (%s)",
+                static_cast<int>(major), static_cast<int>(minor), gl_string(GL_VERSION));
+            return false;
+        }
+
+        GLint max_units = 0;
+        GLint max_size = 0;
+        GLint max_ubo_bindings = 0;
+        api.GetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &max_units);
+        api.GetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
+        api.GetIntegerv(GL_MAX_UNIFORM_BUFFER_BINDINGS, &max_ubo_bindings);
+        max_texture_units_ = max_units > 0 ? static_cast<u32>(max_units) : 1u;
+        max_texture_size_ = max_size > 0 ? static_cast<u32>(max_size) : 2048u;
+        max_uniform_buffer_bindings_ =
+            max_ubo_bindings > 0 ? static_cast<u32>(max_ubo_bindings) : 1u;
+
+        while (api.GetError() != GL_NO_ERROR) {
+        }
+        // Core Profile 下必须绑定 VAO 才能安全操作 ELEMENT_ARRAY_BUFFER；
+        // scratch VAO 作为未绑定管线时的默认 VAO
+        api.GenVertexArrays(1, &scratch_vao_);
+        if (scratch_vao_ == 0 || !check_gl_error("init/scratch_vao")) {
+            if (scratch_vao_ != 0) {
+                api.DeleteVertexArrays(1, &scratch_vao_);
+                scratch_vao_ = 0;
+            }
+            log(LogLevel::Error, "init: failed to create internal VAO");
+            return false;
+        }
+        api.BindVertexArray(scratch_vao_);
+        api.Enable(GL_DEPTH_TEST);
+        api.DepthFunc(GL_LESS);
+        api.DepthMask(GL_TRUE);
+        api.Disable(GL_BLEND);
+        api.Disable(GL_CULL_FACE);
+
+        initialized_ = true;
+        log(LogLevel::Info, "GL device initialized: %s | %s | GL %s | GLSL %s",
+            gl_string(GL_VENDOR), gl_string(GL_RENDERER), gl_string(GL_VERSION),
+            gl_string(GL_SHADING_LANGUAGE_VERSION));
+        log(LogLevel::Debug, "GL limits: max_texture_size=%u max_texture_units=%u max_ubo_bindings=%u",
+            static_cast<unsigned>(max_texture_size_), static_cast<unsigned>(max_texture_units_),
+            static_cast<unsigned>(max_uniform_buffer_bindings_));
+        return true;
+    }
+
+    void shutdown() override
+    {
+        if (!initialized_) return;
+        gl::GLFunctions &api = gl::gl();
+        api.UseProgram(0);
+        api.BindVertexArray(0);
+        api.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        for (PipelineSlot &p : pipelines_) {
+            if (p.alive) {
+                api.DeleteProgram(p.program);
+                api.DeleteVertexArrays(1, &p.vao);
+            }
+        }
+        for (ShaderSlot &s : shaders_) {
+            if (s.alive) api.DeleteShader(s.id);
+        }
+        for (FramebufferSlot &f : framebuffers_) {
+            if (f.alive) {
+                api.DeleteFramebuffers(1, &f.fbo);
+                if (f.rbo != 0) api.DeleteRenderbuffers(1, &f.rbo);
+            }
+        }
+        for (TextureSlot &t : textures_) {
+            if (t.alive) api.DeleteTextures(1, &t.id);
+        }
+        for (BufferSlot &b : buffers_) {
+            if (b.alive) api.DeleteBuffers(1, &b.id);
+        }
+        if (scratch_vao_ != 0) {
+            api.DeleteVertexArrays(1, &scratch_vao_);
+            scratch_vao_ = 0;
+        }
+        while (api.GetError() != GL_NO_ERROR) {
+        }
+        pipelines_.clear();
+        pipeline_free_.clear();
+        shaders_.clear();
+        shader_free_.clear();
+        framebuffers_.clear();
+        framebuffer_free_.clear();
+        textures_.clear();
+        texture_free_.clear();
+        buffers_.clear();
+        buffer_free_.clear();
+        current_pipeline_ = kInvalidHandle;
+        bound_vertex_buffer_ = kInvalidHandle;
+        bound_index_buffer_ = kInvalidHandle;
+        bound_framebuffer_ = kInvalidHandle;
+        active_texture_unit_ = 0;
+        initialized_ = false;
+    }
+
+    const char *backend_name() const override { return "OpenGL 3.3 Core"; }
+
+    BufferHandle create_buffer(const BufferDesc &desc, const void *data) override
+    {
+        if (!initialized_) {
+            log(LogLevel::Error, "create_buffer: device not initialized");
+            return kInvalidHandle;
+        }
+        if (desc.size_bytes == 0) {
+            log(LogLevel::Error, "create_buffer: size_bytes must be > 0");
+            return kInvalidHandle;
+        }
+        gl::GLFunctions &api = gl::gl();
+        GLenum target = to_gl_buffer_target(desc.type);
+        GLenum usage = to_gl_buffer_usage(desc.usage);
+        const bool is_element = (target == GL_ELEMENT_ARRAY_BUFFER);
+        const GLuint prev_vao = is_element ? current_vao() : 0;
+        if (is_element) api.BindVertexArray(scratch_vao_);
+        GLuint id = 0;
+        api.GenBuffers(1, &id);
+        if (id == 0) {
+            log(LogLevel::Error, "create_buffer: glGenBuffers failed");
+            if (is_element) api.BindVertexArray(prev_vao);
+            return kInvalidHandle;
+        }
+        api.BindBuffer(target, id);
+        api.BufferData(target, static_cast<GLsizeiptr>(desc.size_bytes), data, usage);
+        api.BindBuffer(target, 0);
+        if (is_element) api.BindVertexArray(prev_vao);
+        if (!check_gl_error("create_buffer")) {
+            api.DeleteBuffers(1, &id);
+            return kInvalidHandle;
+        }
+        u32 h = alloc_slot(buffers_, buffer_free_);
+        buffers_[h - 1] = BufferSlot{id, desc.type, desc.size_bytes, true};
+        return h;
+    }
+
+    bool update_buffer(BufferHandle h, const void *data, u32 size_bytes, u32 offset_bytes) override
+    {
+        if (!initialized_) {
+            log(LogLevel::Error, "update_buffer: device not initialized");
+            return false;
+        }
+        if (!slot_alive(buffers_, h)) {
+            log(LogLevel::Error, "update_buffer: invalid handle %u", static_cast<unsigned>(h));
+            return false;
+        }
+        if (!data) {
+            log(LogLevel::Error, "update_buffer: null data");
+            return false;
+        }
+        if (size_bytes == 0) {
+            log(LogLevel::Error, "update_buffer: size_bytes must be > 0");
+            return false;
+        }
+        BufferSlot &slot = buffers_[h - 1];
+        if (static_cast<u64>(offset_bytes) + static_cast<u64>(size_bytes) >
+            static_cast<u64>(slot.size_bytes)) {
+            log(LogLevel::Error, "update_buffer: range [%u, %u) exceeds buffer size %u",
+                static_cast<unsigned>(offset_bytes),
+                static_cast<unsigned>(offset_bytes + size_bytes),
+                static_cast<unsigned>(slot.size_bytes));
+            return false;
+        }
+        gl::GLFunctions &api = gl::gl();
+        GLenum target = to_gl_buffer_target(slot.type);
+        const bool is_element = (target == GL_ELEMENT_ARRAY_BUFFER);
+        // 元素缓冲绑定属于 VAO 状态：用 scratch VAO 承载更新，避免破坏当前管线 VAO
+        const GLuint prev_vao = is_element ? current_vao() : 0;
+        if (is_element) api.BindVertexArray(scratch_vao_);
+        api.BindBuffer(target, slot.id);
+        api.BufferSubData(target, static_cast<GLintptr>(offset_bytes),
+                          static_cast<GLsizeiptr>(size_bytes), data);
+        api.BindBuffer(target, 0);
+        if (is_element) api.BindVertexArray(prev_vao);
+        return check_gl_error("update_buffer");
+    }
+
+    void destroy_buffer(BufferHandle h) override
+    {
+        if (!slot_alive(buffers_, h)) {
+            log(LogLevel::Warn, "destroy_buffer: invalid handle %u", static_cast<unsigned>(h));
+            return;
+        }
+        BufferSlot &slot = buffers_[h - 1];
+        gl::gl().DeleteBuffers(1, &slot.id);
+        slot = BufferSlot{};
+        buffer_free_.push_back(h - 1);
+        if (bound_vertex_buffer_ == h) bound_vertex_buffer_ = kInvalidHandle;
+        if (bound_index_buffer_ == h) bound_index_buffer_ = kInvalidHandle;
+    }
+
+    ShaderHandle create_shader(const ShaderDesc &desc) override
+    {
+        if (!initialized_) {
+            log(LogLevel::Error, "create_shader: device not initialized");
+            return kInvalidHandle;
+        }
+        if (!desc.source || !*desc.source) {
+            log(LogLevel::Error, "create_shader: empty shader source");
+            return kInvalidHandle;
+        }
+        GLenum stage = 0;
+        switch (desc.stage) {
+        case ShaderStage::Vertex:
+            stage = GL_VERTEX_SHADER;
+            break;
+        case ShaderStage::Fragment:
+            stage = GL_FRAGMENT_SHADER;
+            break;
+        case ShaderStage::Compute:
+        default:
+            log(LogLevel::Error, "create_shader: compute shader unsupported on OpenGL 3.3 Core backend");
+            return kInvalidHandle;
+        }
+
+        gl::GLFunctions &api = gl::gl();
+        GLuint id = api.CreateShader(stage);
+        if (id == 0) {
+            log(LogLevel::Error, "create_shader: glCreateShader failed");
+            return kInvalidHandle;
+        }
+        const GLchar *src = desc.source;
+        api.ShaderSource(id, 1, &src, nullptr);
+        api.CompileShader(id);
+        GLint compiled = 0;
+        api.GetShaderiv(id, GL_COMPILE_STATUS, &compiled);
+        std::string info = get_shader_info_log(id);
+        if (!compiled) {
+            log(LogLevel::Error, "shader compile failed (%s): %s",
+                desc.stage == ShaderStage::Vertex ? "vertex" : "fragment",
+                info.empty() ? "(no log)" : info.c_str());
+            api.DeleteShader(id);
+            check_gl_error("create_shader/compile");
+            return kInvalidHandle;
+        }
+        if (!info.empty()) {
+            log(LogLevel::Debug, "shader compile info: %s", info.c_str());
+        }
+        if (!check_gl_error("create_shader")) {
+            api.DeleteShader(id);
+            return kInvalidHandle;
+        }
+        u32 h = alloc_slot(shaders_, shader_free_);
+        shaders_[h - 1] = ShaderSlot{id, desc.stage, true};
+        return h;
+    }
+
+    void destroy_shader(ShaderHandle h) override
+    {
+        if (!slot_alive(shaders_, h)) {
+            log(LogLevel::Warn, "destroy_shader: invalid handle %u", static_cast<unsigned>(h));
+            return;
+        }
+        ShaderSlot &slot = shaders_[h - 1];
+        gl::gl().DeleteShader(slot.id);
+        slot = ShaderSlot{};
+        shader_free_.push_back(h - 1);
+    }
+
+    PipelineHandle create_pipeline(const PipelineDesc &desc) override
+    {
+        if (!initialized_) {
+            log(LogLevel::Error, "create_pipeline: device not initialized");
+            return kInvalidHandle;
+        }
+        if (!slot_alive(shaders_, desc.vertex_shader) ||
+            shaders_[desc.vertex_shader - 1].stage != ShaderStage::Vertex) {
+            log(LogLevel::Error, "create_pipeline: invalid vertex shader handle");
+            return kInvalidHandle;
+        }
+        if (!slot_alive(shaders_, desc.fragment_shader) ||
+            shaders_[desc.fragment_shader - 1].stage != ShaderStage::Fragment) {
+            log(LogLevel::Error, "create_pipeline: invalid fragment shader handle");
+            return kInvalidHandle;
+        }
+        if (desc.attribute_count > 0) {
+            if (!desc.attributes || desc.stride_bytes == 0) {
+                log(LogLevel::Error, "create_pipeline: invalid vertex layout");
+                return kInvalidHandle;
+            }
+            for (u32 i = 0; i < desc.attribute_count; ++i) {
+                const VertexAttribute &a = desc.attributes[i];
+                if (a.components < 1 || a.components > 4) {
+                    log(LogLevel::Error, "create_pipeline: attribute %u components out of range [1,4]",
+                        static_cast<unsigned>(i));
+                    return kInvalidHandle;
+                }
+                if (a.offset_bytes + a.components * sizeof(f32) > desc.stride_bytes) {
+                    log(LogLevel::Error, "create_pipeline: attribute %u exceeds stride",
+                        static_cast<unsigned>(i));
+                    return kInvalidHandle;
+                }
+            }
+        }
+        if (desc.uniform_block_count > 0) {
+            if (!desc.uniform_blocks) {
+                log(LogLevel::Error, "create_pipeline: missing uniform block binding array");
+                return kInvalidHandle;
+            }
+            for (u32 i = 0; i < desc.uniform_block_count; ++i) {
+                const UniformBlockBinding &ub = desc.uniform_blocks[i];
+                if (!ub.name || !*ub.name) {
+                    log(LogLevel::Error, "create_pipeline: uniform block %u has empty name",
+                        static_cast<unsigned>(i));
+                    return kInvalidHandle;
+                }
+                if (ub.binding >= max_uniform_buffer_bindings_) {
+                    log(LogLevel::Error,
+                        "create_pipeline: uniform block '%s' binding %u exceeds max %u",
+                        ub.name, static_cast<unsigned>(ub.binding),
+                        static_cast<unsigned>(max_uniform_buffer_bindings_));
+                    return kInvalidHandle;
+                }
+            }
+        }
+
+        gl::GLFunctions &api = gl::gl();
+        GLuint program = api.CreateProgram();
+        if (program == 0) {
+            log(LogLevel::Error, "create_pipeline: glCreateProgram failed");
+            return kInvalidHandle;
+        }
+        api.AttachShader(program, shaders_[desc.vertex_shader - 1].id);
+        api.AttachShader(program, shaders_[desc.fragment_shader - 1].id);
+        api.LinkProgram(program);
+        GLint linked = 0;
+        api.GetProgramiv(program, GL_LINK_STATUS, &linked);
+        std::string info = get_program_info_log(program);
+        if (!linked) {
+            log(LogLevel::Error, "pipeline link failed: %s", info.empty() ? "(no log)" : info.c_str());
+            api.DeleteProgram(program);
+            check_gl_error("create_pipeline/link");
+            return kInvalidHandle;
+        }
+        if (!info.empty()) {
+            log(LogLevel::Debug, "pipeline link info: %s", info.c_str());
+        }
+        if (!check_gl_error("create_pipeline/link")) {
+            api.DeleteProgram(program);
+            return kInvalidHandle;
+        }
+
+        for (u32 i = 0; i < desc.uniform_block_count; ++i) {
+            const UniformBlockBinding &ub = desc.uniform_blocks[i];
+            const GLuint block_index = api.GetUniformBlockIndex(program, ub.name);
+            if (block_index == GL_INVALID_INDEX) {
+                log(LogLevel::Warn, "create_pipeline: uniform block '%s' not active/found in pipeline",
+                    ub.name);
+                continue;
+            }
+            api.UniformBlockBinding(program, block_index, static_cast<GLuint>(ub.binding));
+        }
+        if (!check_gl_error("create_pipeline/uniform_blocks")) {
+            api.DeleteProgram(program);
+            return kInvalidHandle;
+        }
+
+        GLuint vao = 0;
+        api.GenVertexArrays(1, &vao);
+        if (vao == 0 || !check_gl_error("create_pipeline/vao")) {
+            if (vao != 0) api.DeleteVertexArrays(1, &vao);
+            api.DeleteProgram(program);
+            log(LogLevel::Error, "create_pipeline: glGenVertexArrays failed");
+            return kInvalidHandle;
+        }
+
+        u32 h = alloc_slot(pipelines_, pipeline_free_);
+        PipelineSlot &slot = pipelines_[h - 1];
+        slot = PipelineSlot{};
+        slot.program = program;
+        slot.vao = vao;
+        slot.stride_bytes = desc.stride_bytes;
+        slot.depth_test = desc.depth_test;
+        slot.depth_write = desc.depth_write;
+        slot.cull_back = desc.cull_back;
+        slot.blend = desc.blend;
+        if (desc.attribute_count > 0) {
+            slot.attributes.assign(desc.attributes, desc.attributes + desc.attribute_count);
+        }
+        slot.alive = true;
+        return h;
+    }
+
+    void destroy_pipeline(PipelineHandle h) override
+    {
+        if (!slot_alive(pipelines_, h)) {
+            log(LogLevel::Warn, "destroy_pipeline: invalid handle %u", static_cast<unsigned>(h));
+            return;
+        }
+        gl::GLFunctions &api = gl::gl();
+        PipelineSlot &slot = pipelines_[h - 1];
+        api.DeleteProgram(slot.program);
+        api.DeleteVertexArrays(1, &slot.vao);
+        slot = PipelineSlot{};
+        pipeline_free_.push_back(h - 1);
+        if (current_pipeline_ == h) {
+            api.UseProgram(0);
+            api.BindVertexArray(scratch_vao_);
+            api.Enable(GL_DEPTH_TEST);
+            api.DepthMask(GL_TRUE);
+            api.Disable(GL_BLEND);
+            api.Disable(GL_CULL_FACE);
+            current_pipeline_ = kInvalidHandle;
+            bound_vertex_buffer_ = kInvalidHandle;
+            bound_index_buffer_ = kInvalidHandle;
+        }
+    }
+
+    TextureHandle create_texture(const TextureDesc &desc) override
+    {
+        if (!initialized_) {
+            log(LogLevel::Error, "create_texture: device not initialized");
+            return kInvalidHandle;
+        }
+        if (desc.width == 0 || desc.height == 0) {
+            log(LogLevel::Error, "create_texture: width/height must be > 0");
+            return kInvalidHandle;
+        }
+        if (desc.width > max_texture_size_ || desc.height > max_texture_size_) {
+            log(LogLevel::Error, "create_texture: %ux%u exceeds max texture size %u",
+                static_cast<unsigned>(desc.width), static_cast<unsigned>(desc.height),
+                static_cast<unsigned>(max_texture_size_));
+            return kInvalidHandle;
+        }
+        GLint internal_format = 0;
+        GLenum format = 0;
+        switch (desc.format) {
+        case TextureFormat::RGB8:
+            internal_format = GL_RGB8;
+            format = GL_RGB;
+            break;
+        case TextureFormat::RGBA8:
+            internal_format = GL_RGBA8;
+            format = GL_RGBA;
+            break;
+        default:
+            log(LogLevel::Error, "create_texture: unsupported texture format");
+            return kInvalidHandle;
+        }
+
+        gl::GLFunctions &api = gl::gl();
+        GLuint id = 0;
+        api.GenTextures(1, &id);
+        if (id == 0) {
+            log(LogLevel::Error, "create_texture: glGenTextures failed");
+            return kInvalidHandle;
+        }
+
+        // 保存并恢复活动纹理单元与 unit0 绑定，避免创建纹理破坏已有绑定状态
+        api.ActiveTexture(GL_TEXTURE0);
+        GLint prev_binding = 0;
+        api.GetIntegerv(GL_TEXTURE_BINDING_2D, &prev_binding);
+        api.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        api.BindTexture(GL_TEXTURE_2D, id);
+        api.TexImage2D(GL_TEXTURE_2D, 0, internal_format,
+                       static_cast<GLsizei>(desc.width), static_cast<GLsizei>(desc.height),
+                       0, format, GL_UNSIGNED_BYTE, desc.data);
+        const GLint min_filter = desc.generate_mipmaps
+            ? to_gl_mip_filter(desc.min_filter)
+            : to_gl_filter(desc.min_filter);
+        api.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
+        api.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, to_gl_filter(desc.mag_filter));
+        api.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, to_gl_wrap(desc.wrap_u));
+        api.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, to_gl_wrap(desc.wrap_v));
+        if (desc.generate_mipmaps) {
+            api.GenerateMipmap(GL_TEXTURE_2D);
+        }
+        api.BindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_binding));
+        api.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        api.ActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + static_cast<GLint>(active_texture_unit_)));
+
+        if (!check_gl_error("create_texture")) {
+            api.DeleteTextures(1, &id);
+            return kInvalidHandle;
+        }
+        u32 h = alloc_slot(textures_, texture_free_);
+        textures_[h - 1] = TextureSlot{id, desc.width, desc.height, true};
+        return h;
+    }
+
+    void destroy_texture(TextureHandle h) override
+    {
+        if (!slot_alive(textures_, h)) {
+            log(LogLevel::Warn, "destroy_texture: invalid handle %u", static_cast<unsigned>(h));
+            return;
+        }
+        TextureSlot &slot = textures_[h - 1];
+        gl::gl().DeleteTextures(1, &slot.id);
+        slot = TextureSlot{};
+        texture_free_.push_back(h - 1);
+    }
+
+    FramebufferHandle create_framebuffer(const FramebufferDesc &desc) override
+    {
+        if (!initialized_) {
+            log(LogLevel::Error, "create_framebuffer: device not initialized");
+            return kInvalidHandle;
+        }
+        if (desc.width == 0 || desc.height == 0) {
+            log(LogLevel::Error, "create_framebuffer: width/height must be > 0");
+            return kInvalidHandle;
+        }
+        if (desc.width > max_texture_size_ || desc.height > max_texture_size_) {
+            log(LogLevel::Error, "create_framebuffer: %ux%u exceeds max texture size %u",
+                static_cast<unsigned>(desc.width), static_cast<unsigned>(desc.height),
+                static_cast<unsigned>(max_texture_size_));
+            return kInvalidHandle;
+        }
+        if (desc.color_format != TextureFormat::RGBA8 && desc.color_format != TextureFormat::RGB8) {
+            log(LogLevel::Error, "create_framebuffer: unsupported color format");
+            return kInvalidHandle;
+        }
+
+        TextureDesc tex_desc{};
+        tex_desc.width = desc.width;
+        tex_desc.height = desc.height;
+        tex_desc.format = desc.color_format;
+        tex_desc.min_filter = TextureFilter::Linear;
+        tex_desc.mag_filter = TextureFilter::Linear;
+        tex_desc.wrap_u = TextureWrap::ClampToEdge;
+        tex_desc.wrap_v = TextureWrap::ClampToEdge;
+        tex_desc.generate_mipmaps = false;
+        tex_desc.data = nullptr;
+        TextureHandle color_tex = create_texture(tex_desc);
+        if (color_tex == kInvalidHandle) {
+            log(LogLevel::Error, "create_framebuffer: failed to create color attachment texture");
+            return kInvalidHandle;
+        }
+
+        gl::GLFunctions &api = gl::gl();
+        GLuint fbo = 0;
+        api.GenFramebuffers(1, &fbo);
+        if (fbo == 0) {
+            log(LogLevel::Error, "create_framebuffer: glGenFramebuffers failed");
+            destroy_texture(color_tex);
+            return kInvalidHandle;
+        }
+
+        const FramebufferHandle prev = bound_framebuffer_;
+        api.BindFramebuffer(GL_FRAMEBUFFER, fbo);
+        api.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                 textures_[color_tex - 1].id, 0);
+
+        GLuint rbo = 0;
+        if (desc.depth) {
+            api.GenRenderbuffers(1, &rbo);
+            if (rbo == 0) {
+                log(LogLevel::Error, "create_framebuffer: glGenRenderbuffers failed");
+                restore_framebuffer(prev);
+                api.DeleteFramebuffers(1, &fbo);
+                destroy_texture(color_tex);
+                return kInvalidHandle;
+            }
+            api.BindRenderbuffer(GL_RENDERBUFFER, rbo);
+            api.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24,
+                                    static_cast<GLsizei>(desc.width), static_cast<GLsizei>(desc.height));
+            api.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rbo);
+            api.BindRenderbuffer(GL_RENDERBUFFER, 0);
+        }
+
+        const GLenum draw_buffer = GL_COLOR_ATTACHMENT0;
+        api.DrawBuffers(1, &draw_buffer);
+        const GLenum status = api.CheckFramebufferStatus(GL_FRAMEBUFFER);
+        restore_framebuffer(prev);
+
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            log(LogLevel::Error, "create_framebuffer: incomplete framebuffer (status=0x%04X, %ux%u)",
+                static_cast<unsigned>(status), static_cast<unsigned>(desc.width),
+                static_cast<unsigned>(desc.height));
+            if (rbo != 0) api.DeleteRenderbuffers(1, &rbo);
+            api.DeleteFramebuffers(1, &fbo);
+            destroy_texture(color_tex);
+            check_gl_error("create_framebuffer");
+            return kInvalidHandle;
+        }
+        if (!check_gl_error("create_framebuffer")) {
+            if (rbo != 0) api.DeleteRenderbuffers(1, &rbo);
+            api.DeleteFramebuffers(1, &fbo);
+            destroy_texture(color_tex);
+            return kInvalidHandle;
+        }
+
+        const u32 h = alloc_slot(framebuffers_, framebuffer_free_);
+        framebuffers_[h - 1] = FramebufferSlot{fbo, rbo, color_tex, desc.width, desc.height, true};
+        return h;
+    }
+
+    void destroy_framebuffer(FramebufferHandle h) override
+    {
+        if (!slot_alive(framebuffers_, h)) {
+            log(LogLevel::Warn, "destroy_framebuffer: invalid handle %u", static_cast<unsigned>(h));
+            return;
+        }
+        gl::GLFunctions &api = gl::gl();
+        FramebufferSlot &slot = framebuffers_[h - 1];
+        GLuint fbo = slot.fbo;
+        GLuint rbo = slot.rbo;
+        const TextureHandle color_tex = slot.color_texture;
+        if (bound_framebuffer_ == h) {
+            api.BindFramebuffer(GL_FRAMEBUFFER, 0);
+            bound_framebuffer_ = kInvalidHandle;
+        }
+        api.DeleteFramebuffers(1, &fbo);
+        if (rbo != 0) api.DeleteRenderbuffers(1, &rbo);
+        slot = FramebufferSlot{};
+        framebuffer_free_.push_back(h - 1);
+        if (color_tex != kInvalidHandle) {
+            destroy_texture(color_tex);
+        }
+    }
+
+    void bind_framebuffer(FramebufferHandle h) override
+    {
+        if (!initialized_) return;
+        if (h == kInvalidHandle) {
+            gl::gl().BindFramebuffer(GL_FRAMEBUFFER, 0);
+            bound_framebuffer_ = kInvalidHandle;
+            check_gl_error("bind_framebuffer(0)");
+            return;
+        }
+        if (!slot_alive(framebuffers_, h)) {
+            log(LogLevel::Error, "bind_framebuffer: invalid handle %u", static_cast<unsigned>(h));
+            return;
+        }
+        gl::gl().BindFramebuffer(GL_FRAMEBUFFER, framebuffers_[h - 1].fbo);
+        bound_framebuffer_ = h;
+        check_gl_error("bind_framebuffer");
+    }
+
+    TextureHandle framebuffer_color_texture(FramebufferHandle h) override
+    {
+        if (!slot_alive(framebuffers_, h)) {
+            log(LogLevel::Error, "framebuffer_color_texture: invalid handle %u",
+                static_cast<unsigned>(h));
+            return kInvalidHandle;
+        }
+        return framebuffers_[h - 1].color_texture;
+    }
+
+    void set_viewport(u32 x, u32 y, u32 width, u32 height) override
+    {
+        if (!initialized_) return;
+        gl::gl().Viewport(static_cast<GLint>(x), static_cast<GLint>(y),
+                          static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+    }
+
+    void clear(f32 r, f32 g, f32 b, f32 a) override
+    {
+        if (!initialized_) return;
+        gl::GLFunctions &api = gl::gl();
+        api.ClearColor(r, g, b, a);
+        // glClear 受深度写掩码影响；先强制打开，清完恢复当前管线状态
+        api.DepthMask(GL_TRUE);
+        api.Clear(static_cast<GLbitfield>(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT));
+        if (slot_alive(pipelines_, current_pipeline_)) {
+            apply_pipeline_state(pipelines_[current_pipeline_ - 1]);
+        }
+        check_gl_error("clear");
+    }
+
+    void bind_pipeline(PipelineHandle h) override
+    {
+        if (!initialized_) return;
+        gl::GLFunctions &api = gl::gl();
+        if (h == kInvalidHandle) {
+            api.UseProgram(0);
+            api.BindVertexArray(scratch_vao_);
+            current_pipeline_ = kInvalidHandle;
+            bound_vertex_buffer_ = kInvalidHandle;
+            bound_index_buffer_ = kInvalidHandle;
+            api.Enable(GL_DEPTH_TEST);
+            api.DepthMask(GL_TRUE);
+            api.Disable(GL_BLEND);
+            api.Disable(GL_CULL_FACE);
+            check_gl_error("bind_pipeline(unbind)");
+            return;
+        }
+        if (!slot_alive(pipelines_, h)) {
+            log(LogLevel::Error, "bind_pipeline: invalid handle %u", static_cast<unsigned>(h));
+            return;
+        }
+        PipelineSlot &p = pipelines_[h - 1];
+        api.UseProgram(p.program);
+        api.BindVertexArray(p.vao);
+        current_pipeline_ = h;
+        bound_vertex_buffer_ = kInvalidHandle;
+        bound_index_buffer_ = kInvalidHandle;
+        apply_pipeline_state(p);
+        check_gl_error("bind_pipeline");
+    }
+
+    void bind_vertex_buffer(BufferHandle h) override
+    {
+        if (!initialized_) return;
+        if (current_pipeline_ == kInvalidHandle) {
+            log(LogLevel::Error, "bind_vertex_buffer: no pipeline bound");
+            return;
+        }
+        if (!slot_alive(buffers_, h)) {
+            log(LogLevel::Error, "bind_vertex_buffer: invalid handle %u", static_cast<unsigned>(h));
+            return;
+        }
+        BufferSlot &buf = buffers_[h - 1];
+        if (buf.type != BufferType::Vertex) {
+            log(LogLevel::Error, "bind_vertex_buffer: buffer is not a vertex buffer");
+            return;
+        }
+        PipelineSlot &p = pipelines_[current_pipeline_ - 1];
+        gl::GLFunctions &api = gl::gl();
+        api.BindVertexArray(p.vao);
+        api.BindBuffer(GL_ARRAY_BUFFER, buf.id);
+        for (const VertexAttribute &a : p.attributes) {
+            api.EnableVertexAttribArray(a.location);
+            api.VertexAttribPointer(
+                a.location, static_cast<GLint>(a.components), GL_FLOAT, GL_FALSE,
+                static_cast<GLsizei>(p.stride_bytes),
+                reinterpret_cast<const void *>(static_cast<std::uintptr_t>(a.offset_bytes)));
+        }
+        bound_vertex_buffer_ = h;
+        check_gl_error("bind_vertex_buffer");
+    }
+
+    void bind_index_buffer(BufferHandle h) override
+    {
+        if (!initialized_) return;
+        if (current_pipeline_ == kInvalidHandle) {
+            log(LogLevel::Error, "bind_index_buffer: no pipeline bound");
+            return;
+        }
+        gl::GLFunctions &api = gl::gl();
+        if (h == kInvalidHandle) {
+            api.BindVertexArray(pipelines_[current_pipeline_ - 1].vao);
+            api.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+            bound_index_buffer_ = kInvalidHandle;
+            check_gl_error("bind_index_buffer(unbind)");
+            return;
+        }
+        if (!slot_alive(buffers_, h)) {
+            log(LogLevel::Error, "bind_index_buffer: invalid handle %u", static_cast<unsigned>(h));
+            return;
+        }
+        BufferSlot &buf = buffers_[h - 1];
+        if (buf.type != BufferType::Index) {
+            log(LogLevel::Error, "bind_index_buffer: buffer is not an index buffer");
+            return;
+        }
+        PipelineSlot &p = pipelines_[current_pipeline_ - 1];
+        api.BindVertexArray(p.vao);
+        api.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, buf.id);
+        bound_index_buffer_ = h;
+        check_gl_error("bind_index_buffer");
+    }
+
+    void bind_texture(u32 slot, TextureHandle h) override
+    {
+        if (!initialized_) return;
+        if (slot >= max_texture_units_) {
+            log(LogLevel::Error, "bind_texture: slot %u exceeds max texture units %u",
+                static_cast<unsigned>(slot), static_cast<unsigned>(max_texture_units_));
+            return;
+        }
+        gl::GLFunctions &api = gl::gl();
+        api.ActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + static_cast<GLint>(slot)));
+        active_texture_unit_ = slot;
+        if (h == kInvalidHandle) {
+            api.BindTexture(GL_TEXTURE_2D, 0);
+            check_gl_error("bind_texture(unbind)");
+            return;
+        }
+        if (!slot_alive(textures_, h)) {
+            log(LogLevel::Error, "bind_texture: invalid handle %u", static_cast<unsigned>(h));
+            return;
+        }
+        api.BindTexture(GL_TEXTURE_2D, textures_[h - 1].id);
+        check_gl_error("bind_texture");
+    }
+
+    void bind_uniform_buffer(u32 binding, BufferHandle h) override
+    {
+        if (!initialized_) return;
+        if (binding >= max_uniform_buffer_bindings_) {
+            log(LogLevel::Error, "bind_uniform_buffer: binding %u exceeds max uniform buffer bindings %u",
+                static_cast<unsigned>(binding), static_cast<unsigned>(max_uniform_buffer_bindings_));
+            return;
+        }
+        GLuint id = 0;
+        if (h != kInvalidHandle) {
+            if (!slot_alive(buffers_, h)) {
+                log(LogLevel::Error, "bind_uniform_buffer: invalid handle %u",
+                    static_cast<unsigned>(h));
+                return;
+            }
+            BufferSlot &buf = buffers_[h - 1];
+            if (buf.type != BufferType::Uniform) {
+                log(LogLevel::Error, "bind_uniform_buffer: buffer is not a uniform buffer");
+                return;
+            }
+            id = buf.id;
+        }
+        gl::gl().BindBufferBase(GL_UNIFORM_BUFFER, binding, id);
+        check_gl_error("bind_uniform_buffer");
+    }
+
+    void set_uniform_i32(PipelineHandle h, const char *name, i32 value) override
+    {
+        const GLint loc = locate_uniform(h, name, "set_uniform_i32");
+        if (loc < 0) return;
+        gl::gl().Uniform1i(loc, static_cast<GLint>(value));
+        check_gl_error("set_uniform_i32");
+    }
+
+    void set_uniform_f32(PipelineHandle h, const char *name, f32 value) override
+    {
+        const GLint loc = locate_uniform(h, name, "set_uniform_f32");
+        if (loc < 0) return;
+        gl::gl().Uniform1f(loc, value);
+        check_gl_error("set_uniform_f32");
+    }
+
+    void set_uniform_vec3(PipelineHandle h, const char *name, f32 x, f32 y, f32 z) override
+    {
+        const GLint loc = locate_uniform(h, name, "set_uniform_vec3");
+        if (loc < 0) return;
+        gl::gl().Uniform3f(loc, x, y, z);
+        check_gl_error("set_uniform_vec3");
+    }
+
+    void set_uniform_vec4(PipelineHandle h, const char *name, f32 x, f32 y, f32 z, f32 w) override
+    {
+        const GLint loc = locate_uniform(h, name, "set_uniform_vec4");
+        if (loc < 0) return;
+        gl::gl().Uniform4f(loc, x, y, z, w);
+        check_gl_error("set_uniform_vec4");
+    }
+
+    void set_uniform_mat4(PipelineHandle h, const char *name, const f32 *mat4_col_major) override
+    {
+        if (mat4_col_major == nullptr) {
+            log(LogLevel::Error, "set_uniform_mat4: null matrix");
+            return;
+        }
+        const GLint loc = locate_uniform(h, name, "set_uniform_mat4");
+        if (loc < 0) return;
+        gl::gl().UniformMatrix4fv(loc, 1, GL_FALSE, mat4_col_major);
+        check_gl_error("set_uniform_mat4");
+    }
+
+    void draw(PrimitiveType type, u32 vertex_count) override
+    {
+        if (!initialized_) return;
+        if (current_pipeline_ == kInvalidHandle || bound_vertex_buffer_ == kInvalidHandle) {
+            log(LogLevel::Error, "draw: pipeline/vertex buffer not bound");
+            return;
+        }
+        if (vertex_count == 0) return;
+        gl::gl().DrawArrays(to_gl_primitive(type), 0, static_cast<GLsizei>(vertex_count));
+        check_gl_error("draw");
+    }
+
+    void draw_indexed(PrimitiveType type, u32 index_count, IndexType index_type) override
+    {
+        if (!initialized_) return;
+        if (current_pipeline_ == kInvalidHandle || bound_vertex_buffer_ == kInvalidHandle ||
+            bound_index_buffer_ == kInvalidHandle) {
+            log(LogLevel::Error, "draw_indexed: pipeline/vertex/index buffer not bound");
+            return;
+        }
+        if (index_count == 0) return;
+        gl::gl().DrawElements(to_gl_primitive(type), static_cast<GLsizei>(index_count),
+                              to_gl_index_type(index_type), nullptr);
+        check_gl_error("draw_indexed");
+    }
+
+    bool read_pixels(u32 x, u32 y, u32 width, u32 height, u8 *rgba_out, u32 out_size) override
+    {
+        if (!initialized_) {
+            log(LogLevel::Error, "read_pixels: device not initialized");
+            return false;
+        }
+        if (!rgba_out) {
+            log(LogLevel::Error, "read_pixels: null output buffer");
+            return false;
+        }
+        if (width == 0 || height == 0) {
+            log(LogLevel::Error, "read_pixels: width/height must be > 0");
+            return false;
+        }
+        const u64 needed = static_cast<u64>(width) * static_cast<u64>(height) * 4u;
+        if (static_cast<u64>(out_size) < needed) {
+            log(LogLevel::Error, "read_pixels: output buffer too small (need %llu bytes, got %u)",
+                static_cast<unsigned long long>(needed), static_cast<unsigned>(out_size));
+            return false;
+        }
+        gl::GLFunctions &api = gl::gl();
+        api.PixelStorei(GL_PACK_ALIGNMENT, 1);
+        api.ReadPixels(static_cast<GLint>(x), static_cast<GLint>(y),
+                       static_cast<GLsizei>(width), static_cast<GLsizei>(height),
+                       GL_RGBA, GL_UNSIGNED_BYTE, rgba_out);
+        api.PixelStorei(GL_PACK_ALIGNMENT, 4);
+        return check_gl_error("read_pixels");
+    }
+
+private:
+    struct BufferSlot {
+        GLuint id = 0;
+        BufferType type = BufferType::Vertex;
+        u32 size_bytes = 0;
+        bool alive = false;
+    };
+
+    struct ShaderSlot {
+        GLuint id = 0;
+        ShaderStage stage = ShaderStage::Vertex;
+        bool alive = false;
+    };
+
+    struct TextureSlot {
+        GLuint id = 0;
+        u32 width = 0;
+        u32 height = 0;
+        bool alive = false;
+    };
+
+    struct FramebufferSlot {
+        GLuint fbo = 0;
+        GLuint rbo = 0;
+        TextureHandle color_texture = kInvalidHandle;
+        u32 width = 0;
+        u32 height = 0;
+        bool alive = false;
+    };
+
+    struct PipelineSlot {
+        GLuint program = 0;
+        GLuint vao = 0;
+        u32 stride_bytes = 0;
+        std::vector<VertexAttribute> attributes;
+        std::unordered_map<std::string, GLint> uniform_cache;
+        bool depth_test = true;
+        bool depth_write = true;
+        bool cull_back = false;
+        bool blend = false;
+        bool alive = false;
+    };
+
+    GLuint current_vao() const
+    {
+        if (slot_alive(pipelines_, current_pipeline_)) {
+            return pipelines_[current_pipeline_ - 1].vao;
+        }
+        return scratch_vao_;
+    }
+
+    void restore_framebuffer(FramebufferHandle tracked)
+    {
+        GLuint id = 0;
+        if (slot_alive(framebuffers_, tracked)) {
+            id = framebuffers_[tracked - 1].fbo;
+        }
+        gl::gl().BindFramebuffer(GL_FRAMEBUFFER, id);
+        bound_framebuffer_ = tracked;
+    }
+
+    void apply_pipeline_state(const PipelineSlot &p)
+    {
+        gl::GLFunctions &api = gl::gl();
+        if (p.depth_test) {
+            api.Enable(GL_DEPTH_TEST);
+        } else {
+            api.Disable(GL_DEPTH_TEST);
+        }
+        api.DepthMask(p.depth_write ? GL_TRUE : GL_FALSE);
+        if (p.cull_back) {
+            api.Enable(GL_CULL_FACE);
+            api.CullFace(GL_BACK);
+        } else {
+            api.Disable(GL_CULL_FACE);
+        }
+        if (p.blend) {
+            api.Enable(GL_BLEND);
+            api.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        } else {
+            api.Disable(GL_BLEND);
+        }
+    }
+
+    GLint locate_uniform(PipelineHandle h, const char *name, const char *fn_name)
+    {
+        if (!initialized_) return -1;
+        if (!slot_alive(pipelines_, h)) {
+            log(LogLevel::Error, "%s: invalid pipeline handle %u", fn_name, static_cast<unsigned>(h));
+            return -1;
+        }
+        if (h != current_pipeline_) {
+            log(LogLevel::Error, "%s: pipeline %u is not bound (current=%u)", fn_name,
+                static_cast<unsigned>(h), static_cast<unsigned>(current_pipeline_));
+            return -1;
+        }
+        if (!name) {
+            log(LogLevel::Error, "%s: null uniform name", fn_name);
+            return -1;
+        }
+        PipelineSlot &p = pipelines_[h - 1];
+        auto it = p.uniform_cache.find(name);
+        if (it != p.uniform_cache.end()) {
+            return it->second;
+        }
+        const GLint loc = gl::gl().GetUniformLocation(p.program, name);
+        p.uniform_cache.emplace(name, loc);
+        if (loc < 0) {
+            log(LogLevel::Warn, "%s: uniform '%s' not found/unused", fn_name, name);
+        }
+        return loc;
+    }
+
+    bool initialized_ = false;
+    GLuint scratch_vao_ = 0;
+    std::vector<BufferSlot> buffers_;
+    std::vector<u32> buffer_free_;
+    std::vector<ShaderSlot> shaders_;
+    std::vector<u32> shader_free_;
+    std::vector<TextureSlot> textures_;
+    std::vector<u32> texture_free_;
+    std::vector<FramebufferSlot> framebuffers_;
+    std::vector<u32> framebuffer_free_;
+    std::vector<PipelineSlot> pipelines_;
+    std::vector<u32> pipeline_free_;
+    PipelineHandle current_pipeline_ = kInvalidHandle;
+    BufferHandle bound_vertex_buffer_ = kInvalidHandle;
+    BufferHandle bound_index_buffer_ = kInvalidHandle;
+    FramebufferHandle bound_framebuffer_ = kInvalidHandle;
+    u32 active_texture_unit_ = 0;
+    u32 max_texture_units_ = 1;
+    u32 max_texture_size_ = 2048;
+    u32 max_uniform_buffer_bindings_ = 1;
+};
+
+}  // namespace
+
+Device *create_gl_device()
+{
+    return new GLDevice();
+}
+
+}  // namespace octa::rhi

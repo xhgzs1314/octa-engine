@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "rhi/gl/gl_loader.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -269,11 +270,15 @@ public:
         GLint max_ubo_bindings = 0;
         GLint max_vertex_attribs = 0;
         GLint max_samples = 0;
+        GLint max_color_attachments = 0;
+        GLint max_draw_buffers = 0;
         api.GetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &max_units);
         api.GetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
         api.GetIntegerv(GL_MAX_UNIFORM_BUFFER_BINDINGS, &max_ubo_bindings);
         api.GetIntegerv(GL_MAX_VERTEX_ATTRIBS, &max_vertex_attribs);
         api.GetIntegerv(GL_MAX_SAMPLES, &max_samples);
+        api.GetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &max_color_attachments);
+        api.GetIntegerv(GL_MAX_DRAW_BUFFERS, &max_draw_buffers);
         max_texture_units_ = max_units > 0 ? static_cast<u32>(max_units) : 1u;
         max_texture_size_ = max_size > 0 ? static_cast<u32>(max_size) : 2048u;
         max_uniform_buffer_bindings_ =
@@ -281,6 +286,9 @@ public:
         max_vertex_attribs_ =
             max_vertex_attribs > 0 ? static_cast<u32>(max_vertex_attribs) : 16u;
         max_samples_ = max_samples > 0 ? static_cast<u32>(max_samples) : 1u;
+        const u32 ca = max_color_attachments > 0 ? static_cast<u32>(max_color_attachments) : 1u;
+        const u32 db = max_draw_buffers > 0 ? static_cast<u32>(max_draw_buffers) : 1u;
+        max_color_attachments_ = std::min<u32>(4u, std::min(ca, db));
         bound_samplers_.assign(max_texture_units_, kInvalidHandle);
 
         while (api.GetError() != GL_NO_ERROR) {
@@ -308,10 +316,11 @@ public:
             gl_string(GL_VENDOR), gl_string(GL_RENDERER), gl_string(GL_VERSION),
             gl_string(GL_SHADING_LANGUAGE_VERSION));
         log(LogLevel::Debug,
-            "GL limits: max_texture_size=%u max_texture_units=%u max_ubo_bindings=%u max_vertex_attribs=%u max_samples=%u",
+            "GL limits: max_texture_size=%u max_texture_units=%u max_ubo_bindings=%u max_vertex_attribs=%u max_samples=%u max_color_attachments=%u",
             static_cast<unsigned>(max_texture_size_), static_cast<unsigned>(max_texture_units_),
             static_cast<unsigned>(max_uniform_buffer_bindings_),
-            static_cast<unsigned>(max_vertex_attribs_), static_cast<unsigned>(max_samples_));
+            static_cast<unsigned>(max_vertex_attribs_), static_cast<unsigned>(max_samples_),
+            static_cast<unsigned>(max_color_attachments_));
         return true;
     }
 
@@ -324,6 +333,26 @@ public:
         api.BindFramebuffer(GL_FRAMEBUFFER, 0);
         for (u32 i = 0; i < max_texture_units_; ++i) {
             api.BindSampler(i, 0);
+        }
+        if (active_query_ != kInvalidHandle) {
+            api.EndQuery(GL_SAMPLES_PASSED);
+            active_query_ = kInvalidHandle;
+        }
+        if (active_timer_ != kInvalidHandle) {
+            api.EndQuery(GL_TIME_ELAPSED);
+            active_timer_ = kInvalidHandle;
+        }
+        for (QuerySlot &q : queries_) {
+            if (q.alive) {
+                api.DeleteQueries(1, &q.id);
+                q.active = false;
+            }
+        }
+        for (TimerSlot &t : timers_) {
+            if (t.alive) {
+                api.DeleteQueries(1, &t.id);
+                t.active = false;
+            }
         }
         for (PipelineSlot &p : pipelines_) {
             if (p.alive) {
@@ -358,6 +387,10 @@ public:
         }
         pipelines_.clear();
         pipeline_free_.clear();
+        queries_.clear();
+        query_free_.clear();
+        timers_.clear();
+        timer_free_.clear();
         shaders_.clear();
         shader_free_.clear();
         framebuffers_.clear();
@@ -375,6 +408,8 @@ public:
         bound_index_buffer_ = kInvalidHandle;
         bound_framebuffer_ = kInvalidHandle;
         active_texture_unit_ = 0;
+        active_query_ = kInvalidHandle;
+        active_timer_ = kInvalidHandle;
         initialized_ = false;
     }
 
@@ -761,6 +796,11 @@ public:
             compressed = true;
             block_bytes = 16;
             break;
+        case TextureFormat::Depth24:
+            internal_format = GL_DEPTH_COMPONENT24;
+            format = GL_DEPTH_COMPONENT;
+            type = GL_UNSIGNED_INT;
+            break;
         default:
             log(LogLevel::Error, "create_texture: unsupported texture format");
             return kInvalidHandle;
@@ -908,9 +948,41 @@ public:
                 static_cast<unsigned>(max_texture_size_));
             return kInvalidHandle;
         }
-        if (!is_renderable_color_format(desc.color_format)) {
-            log(LogLevel::Error, "create_framebuffer: unsupported color format");
+        const u32 color_count = desc.color_attachment_count;
+        if (color_count > 4 || color_count > max_color_attachments_) {
+            log(LogLevel::Error,
+                "create_framebuffer: color_attachment_count %u exceeds supported max %u",
+                static_cast<unsigned>(color_count),
+                static_cast<unsigned>(max_color_attachments_));
             return kInvalidHandle;
+        }
+        if (color_count == 0 && !desc.depth && !desc.depth_texture) {
+            log(LogLevel::Error, "create_framebuffer: framebuffer has no color/depth attachments");
+            return kInvalidHandle;
+        }
+        if (desc.samples > 1 && color_count > 1) {
+            log(LogLevel::Error,
+                "create_framebuffer: MRT with MSAA unsupported (samples=%u colors=%u)",
+                static_cast<unsigned>(desc.samples), static_cast<unsigned>(color_count));
+            return kInvalidHandle;
+        }
+        if (desc.samples > 1 && desc.depth_texture) {
+            log(LogLevel::Error, "create_framebuffer: MSAA depth texture attachment unsupported");
+            return kInvalidHandle;
+        }
+        if (color_count > 0) {
+            if (!is_renderable_color_format(desc.color_format)) {
+                log(LogLevel::Error, "create_framebuffer: unsupported color format");
+                return kInvalidHandle;
+            }
+            for (u32 i = 1; i < color_count; ++i) {
+                if (!is_renderable_color_format(desc.color_formats[i])) {
+                    log(LogLevel::Error,
+                        "create_framebuffer: attachment %u has unsupported color format",
+                        static_cast<unsigned>(i));
+                    return kInvalidHandle;
+                }
+            }
         }
         if (desc.samples != 1 && desc.samples != 2 && desc.samples != 4 && desc.samples != 8) {
             log(LogLevel::Error,
@@ -947,37 +1019,77 @@ public:
         GLuint fbo = 0;
         GLuint rbo = 0;
         GLuint color_rbo = 0;
-        TextureHandle color_tex = kInvalidHandle;
+        TextureHandle color_textures[4] = {kInvalidHandle, kInvalidHandle, kInvalidHandle,
+                                           kInvalidHandle};
+        TextureHandle depth_tex = kInvalidHandle;
+
+        auto cleanup_textures = [&]() {
+            for (u32 i = 0; i < 4; ++i) {
+                if (color_textures[i] != kInvalidHandle) destroy_texture(color_textures[i]);
+            }
+            if (depth_tex != kInvalidHandle) destroy_texture(depth_tex);
+        };
+
         if (desc.samples == 1) {
-            TextureDesc tex_desc{};
-            tex_desc.width = desc.width;
-            tex_desc.height = desc.height;
-            tex_desc.format = desc.color_format;
-            tex_desc.min_filter = TextureFilter::Linear;
-            tex_desc.mag_filter = TextureFilter::Linear;
-            tex_desc.wrap_u = TextureWrap::ClampToEdge;
-            tex_desc.wrap_v = TextureWrap::ClampToEdge;
-            tex_desc.generate_mipmaps = false;
-            tex_desc.data = nullptr;
-            color_tex = create_texture(tex_desc);
-            if (color_tex == kInvalidHandle) {
-                log(LogLevel::Error, "create_framebuffer: failed to create color attachment texture");
-                return kInvalidHandle;
+            for (u32 i = 0; i < color_count; ++i) {
+                TextureDesc tex_desc{};
+                tex_desc.width = desc.width;
+                tex_desc.height = desc.height;
+                tex_desc.format = (i == 0) ? desc.color_format : desc.color_formats[i];
+                tex_desc.min_filter = TextureFilter::Linear;
+                tex_desc.mag_filter = TextureFilter::Linear;
+                tex_desc.wrap_u = TextureWrap::ClampToEdge;
+                tex_desc.wrap_v = TextureWrap::ClampToEdge;
+                tex_desc.generate_mipmaps = false;
+                tex_desc.data = nullptr;
+                color_textures[i] = create_texture(tex_desc);
+                if (color_textures[i] == kInvalidHandle) {
+                    log(LogLevel::Error,
+                        "create_framebuffer: failed to create color attachment texture %u",
+                        static_cast<unsigned>(i));
+                    cleanup_textures();
+                    return kInvalidHandle;
+                }
+            }
+            if (desc.depth_texture) {
+                TextureDesc depth_desc{};
+                depth_desc.width = desc.width;
+                depth_desc.height = desc.height;
+                depth_desc.format = TextureFormat::Depth24;
+                depth_desc.min_filter = TextureFilter::Nearest;
+                depth_desc.mag_filter = TextureFilter::Nearest;
+                depth_desc.wrap_u = TextureWrap::ClampToEdge;
+                depth_desc.wrap_v = TextureWrap::ClampToEdge;
+                depth_desc.generate_mipmaps = false;
+                depth_desc.data = nullptr;
+                depth_tex = create_texture(depth_desc);
+                if (depth_tex == kInvalidHandle) {
+                    log(LogLevel::Error, "create_framebuffer: failed to create depth texture attachment");
+                    cleanup_textures();
+                    return kInvalidHandle;
+                }
             }
         }
 
         api.GenFramebuffers(1, &fbo);
         if (fbo == 0) {
             log(LogLevel::Error, "create_framebuffer: glGenFramebuffers failed");
-            if (color_tex != kInvalidHandle) destroy_texture(color_tex);
+            cleanup_textures();
             return kInvalidHandle;
         }
         api.BindFramebuffer(GL_FRAMEBUFFER, fbo);
 
         if (desc.samples == 1) {
             if (!desc.force_incomplete) {
-                api.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                                         textures_[color_tex - 1].id, 0);
+                for (u32 i = 0; i < color_count; ++i) {
+                    api.FramebufferTexture2D(GL_FRAMEBUFFER,
+                                             static_cast<GLenum>(GL_COLOR_ATTACHMENT0 + i),
+                                             GL_TEXTURE_2D, textures_[color_textures[i] - 1].id, 0);
+                }
+                if (depth_tex != kInvalidHandle) {
+                    api.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D,
+                                             textures_[depth_tex - 1].id, 0);
+                }
             }
         } else {
             api.GenRenderbuffers(1, &color_rbo);
@@ -998,7 +1110,9 @@ public:
             }
         }
 
-        if (desc.depth) {
+        const bool need_depth_rbo =
+            (desc.samples > 1) ? desc.depth : (desc.depth && !desc.depth_texture);
+        if (need_depth_rbo) {
             api.GenRenderbuffers(1, &rbo);
             if (rbo == 0) {
                 log(LogLevel::Error, "create_framebuffer: glGenRenderbuffers(depth) failed");
@@ -1006,7 +1120,7 @@ public:
                 restore_framebuffer(prev);
                 api.DeleteFramebuffers(1, &fbo);
                 if (color_rbo != 0) api.DeleteRenderbuffers(1, &color_rbo);
-                if (color_tex != kInvalidHandle) destroy_texture(color_tex);
+                cleanup_textures();
                 return kInvalidHandle;
             }
             api.BindRenderbuffer(GL_RENDERBUFFER, rbo);
@@ -1027,21 +1141,28 @@ public:
             api.BindRenderbuffer(GL_RENDERBUFFER, 0);
         }
 
-        const GLenum draw_buffer = GL_COLOR_ATTACHMENT0;
-        api.DrawBuffers(1, &draw_buffer);
+        if (color_count == 0) {
+            api.DrawBuffers(0, nullptr);
+            api.ReadBuffer(GL_NONE);
+        } else {
+            const GLenum draw_buffers[4] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1,
+                                            GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
+            api.DrawBuffers(static_cast<GLsizei>(color_count), draw_buffers);
+        }
         const GLenum status = api.CheckFramebufferStatus(GL_FRAMEBUFFER);
         restore_framebuffer(prev);
 
         if (status != GL_FRAMEBUFFER_COMPLETE) {
             log(LogLevel::Error,
-                "create_framebuffer: incomplete framebuffer (status=0x%04X, %ux%u, samples=%u%s)",
+                "create_framebuffer: incomplete framebuffer (status=0x%04X, %ux%u, samples=%u, colors=%u%s)",
                 static_cast<unsigned>(status), static_cast<unsigned>(desc.width),
                 static_cast<unsigned>(desc.height), static_cast<unsigned>(desc.samples),
+                static_cast<unsigned>(color_count),
                 desc.force_incomplete ? ", forced" : "");
             if (rbo != 0) api.DeleteRenderbuffers(1, &rbo);
             if (color_rbo != 0) api.DeleteRenderbuffers(1, &color_rbo);
             api.DeleteFramebuffers(1, &fbo);
-            if (color_tex != kInvalidHandle) destroy_texture(color_tex);
+            cleanup_textures();
             check_gl_error("create_framebuffer");
             return kInvalidHandle;
         }
@@ -1049,7 +1170,7 @@ public:
             if (rbo != 0) api.DeleteRenderbuffers(1, &rbo);
             if (color_rbo != 0) api.DeleteRenderbuffers(1, &color_rbo);
             api.DeleteFramebuffers(1, &fbo);
-            if (color_tex != kInvalidHandle) destroy_texture(color_tex);
+            cleanup_textures();
             return kInvalidHandle;
         }
 
@@ -1058,7 +1179,9 @@ public:
         slot.fbo = fbo;
         slot.rbo = rbo;
         slot.color_rbo = color_rbo;
-        slot.color_texture = color_tex;
+        slot.color_count = color_count;
+        for (u32 i = 0; i < 4; ++i) slot.color_textures[i] = color_textures[i];
+        slot.depth_texture = depth_tex;
         slot.width = desc.width;
         slot.height = desc.height;
         slot.format = desc.color_format;
@@ -1079,7 +1202,9 @@ public:
         GLuint fbo = slot.fbo;
         GLuint rbo = slot.rbo;
         GLuint color_rbo = slot.color_rbo;
-        const TextureHandle color_tex = slot.color_texture;
+        TextureHandle color_textures[4];
+        for (u32 i = 0; i < 4; ++i) color_textures[i] = slot.color_textures[i];
+        const TextureHandle depth_tex = slot.depth_texture;
         if (bound_framebuffer_ == h) {
             api.BindFramebuffer(GL_FRAMEBUFFER, 0);
             bound_framebuffer_ = kInvalidHandle;
@@ -1089,9 +1214,10 @@ public:
         if (color_rbo != 0) api.DeleteRenderbuffers(1, &color_rbo);
         slot = FramebufferSlot{};
         framebuffer_free_.push_back(h - 1);
-        if (color_tex != kInvalidHandle) {
-            destroy_texture(color_tex);
+        for (u32 i = 0; i < 4; ++i) {
+            if (color_textures[i] != kInvalidHandle) destroy_texture(color_textures[i]);
         }
+        if (depth_tex != kInvalidHandle) destroy_texture(depth_tex);
     }
 
     void bind_framebuffer(FramebufferHandle h) override
@@ -1112,19 +1238,42 @@ public:
         check_gl_error("bind_framebuffer");
     }
 
-    TextureHandle framebuffer_color_texture(FramebufferHandle h) override
+    TextureHandle framebuffer_color_texture(FramebufferHandle h, u32 attachment = 0) override
     {
         if (!slot_alive(framebuffers_, h)) {
             log(LogLevel::Error, "framebuffer_color_texture: invalid handle %u",
                 static_cast<unsigned>(h));
             return kInvalidHandle;
         }
-        if (framebuffers_[h - 1].samples > 1) {
+        const FramebufferSlot &slot = framebuffers_[h - 1];
+        if (slot.samples > 1) {
             log(LogLevel::Error,
                 "framebuffer_color_texture: MSAA framebuffer has no color texture (resolve first)");
             return kInvalidHandle;
         }
-        return framebuffers_[h - 1].color_texture;
+        if (attachment >= slot.color_count) {
+            log(LogLevel::Error,
+                "framebuffer_color_texture: attachment %u out of range (count %u)",
+                static_cast<unsigned>(attachment), static_cast<unsigned>(slot.color_count));
+            return kInvalidHandle;
+        }
+        return slot.color_textures[attachment];
+    }
+
+    TextureHandle framebuffer_depth_texture(FramebufferHandle h) override
+    {
+        if (!slot_alive(framebuffers_, h)) {
+            log(LogLevel::Error, "framebuffer_depth_texture: invalid handle %u",
+                static_cast<unsigned>(h));
+            return kInvalidHandle;
+        }
+        const FramebufferSlot &slot = framebuffers_[h - 1];
+        if (slot.depth_texture == kInvalidHandle) {
+            log(LogLevel::Error,
+                "framebuffer_depth_texture: framebuffer has no depth texture attachment");
+            return kInvalidHandle;
+        }
+        return slot.depth_texture;
     }
 
     bool resolve_framebuffer(FramebufferHandle src, FramebufferHandle dst) override
@@ -1152,6 +1301,10 @@ public:
             log(LogLevel::Error, "resolve_framebuffer: size mismatch %ux%u vs %ux%u",
                 static_cast<unsigned>(s.width), static_cast<unsigned>(s.height),
                 static_cast<unsigned>(d.width), static_cast<unsigned>(d.height));
+            return false;
+        }
+        if (s.color_count == 0 || d.color_count == 0) {
+            log(LogLevel::Error, "resolve_framebuffer: depth-only framebuffer cannot be resolved");
             return false;
         }
         if (s.format != d.format) {
@@ -1461,7 +1614,8 @@ public:
         check_gl_error("draw");
     }
 
-    void draw_indexed(PrimitiveType type, u32 index_count, IndexType index_type) override
+    void draw_indexed(PrimitiveType type, u32 index_count, IndexType index_type,
+                      u32 index_offset_bytes = 0) override
     {
         if (!initialized_) return;
         if (current_pipeline_ == kInvalidHandle || bound_vertex_buffer_ == kInvalidHandle ||
@@ -1471,7 +1625,9 @@ public:
         }
         if (index_count == 0) return;
         gl::gl().DrawElements(to_gl_primitive(type), static_cast<GLsizei>(index_count),
-                              to_gl_index_type(index_type), nullptr);
+                              to_gl_index_type(index_type),
+                              reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
+                                  index_offset_bytes)));
         check_gl_error("draw_indexed");
     }
 
@@ -1493,7 +1649,7 @@ public:
     }
 
     void draw_indexed_instanced(PrimitiveType type, u32 index_count, IndexType index_type,
-                                u32 instance_count) override
+                                u32 instance_count, u32 index_offset_bytes = 0) override
     {
         if (!initialized_) return;
         if (current_pipeline_ == kInvalidHandle || bound_vertex_buffer_ == kInvalidHandle ||
@@ -1509,7 +1665,9 @@ public:
         }
         if (index_count == 0 || instance_count == 0) return;
         gl::gl().DrawElementsInstanced(to_gl_primitive(type), static_cast<GLsizei>(index_count),
-                                       to_gl_index_type(index_type), nullptr,
+                                       to_gl_index_type(index_type),
+                                       reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
+                                           index_offset_bytes)),
                                        static_cast<GLsizei>(instance_count));
         check_gl_error("draw_indexed_instanced");
     }
@@ -1574,6 +1732,245 @@ public:
         return check_gl_error("read_pixels_f32");
     }
 
+    OcclusionQueryHandle create_occlusion_query() override
+    {
+        if (!initialized_) {
+            log(LogLevel::Error, "create_occlusion_query: device not initialized");
+            return kInvalidHandle;
+        }
+        gl::GLFunctions &api = gl::gl();
+        GLuint id = 0;
+        api.GenQueries(1, &id);
+        if (id == 0 || !check_gl_error("create_occlusion_query")) {
+            if (id != 0) api.DeleteQueries(1, &id);
+            while (api.GetError() != GL_NO_ERROR) {
+            }
+            return kInvalidHandle;
+        }
+        const u32 idx = alloc_slot(queries_, query_free_);
+        queries_[idx - 1].id = id;
+        queries_[idx - 1].alive = true;
+        return idx;
+    }
+
+    void destroy_occlusion_query(OcclusionQueryHandle h) override
+    {
+        if (!initialized_ || !slot_alive(queries_, h)) return;
+        gl::GLFunctions &api = gl::gl();
+        QuerySlot &q = queries_[h - 1];
+        if (q.active) {
+            api.EndQuery(GL_SAMPLES_PASSED);
+            active_query_ = kInvalidHandle;
+            q.active = false;
+        }
+        api.DeleteQueries(1, &q.id);
+        q.id = 0;
+        q.alive = false;
+        query_free_.push_back(h - 1);
+        check_gl_error("destroy_occlusion_query");
+    }
+
+    bool begin_occlusion_query(OcclusionQueryHandle h) override
+    {
+        if (!initialized_ || !slot_alive(queries_, h)) {
+            log(LogLevel::Error, "begin_occlusion_query: invalid query handle %u",
+                static_cast<unsigned>(h));
+            return false;
+        }
+        if (active_query_ != kInvalidHandle || queries_[h - 1].active) {
+            log(LogLevel::Error, "begin_occlusion_query: another query is already active");
+            return false;
+        }
+        gl::gl().BeginQuery(GL_SAMPLES_PASSED, queries_[h - 1].id);
+        if (!check_gl_error("begin_occlusion_query")) return false;
+        queries_[h - 1].active = true;
+        active_query_ = h;
+        return true;
+    }
+
+    bool end_occlusion_query(OcclusionQueryHandle h) override
+    {
+        if (!initialized_ || !slot_alive(queries_, h) || active_query_ != h) {
+            log(LogLevel::Error, "end_occlusion_query: query %u is not active",
+                static_cast<unsigned>(h));
+            return false;
+        }
+        gl::gl().EndQuery(GL_SAMPLES_PASSED);
+        if (!check_gl_error("end_occlusion_query")) return false;
+        queries_[h - 1].active = false;
+        active_query_ = kInvalidHandle;
+        return true;
+    }
+
+    bool occlusion_query_result(OcclusionQueryHandle h, u32 &samples_out) override
+    {
+        samples_out = 0;
+        if (!initialized_ || !slot_alive(queries_, h)) {
+            log(LogLevel::Error, "occlusion_query_result: invalid query handle %u",
+                static_cast<unsigned>(h));
+            return false;
+        }
+        if (queries_[h - 1].active || active_query_ == h) {
+            log(LogLevel::Error, "occlusion_query_result: query still active");
+            return false;
+        }
+        gl::GLFunctions &api = gl::gl();
+        GLuint available = 0;
+        api.GetQueryObjectuiv(queries_[h - 1].id, GL_QUERY_RESULT_AVAILABLE, &available);
+        if (!check_gl_error("occlusion_query_result/available")) return false;
+        if (available == 0) {
+            api.Finish();  // 部分驱动需 Finish 才会将 occlusion 查询标记为可用
+            api.GetQueryObjectuiv(queries_[h - 1].id, GL_QUERY_RESULT_AVAILABLE, &available);
+            if (!check_gl_error("occlusion_query_result/available")) return false;
+        }
+        if (available == 0) return false;
+        GLuint samples = 0;
+        api.GetQueryObjectuiv(queries_[h - 1].id, GL_QUERY_RESULT, &samples);
+        if (!check_gl_error("occlusion_query_result/result")) return false;
+        samples_out = samples;
+        return true;
+    }
+
+    GpuTimerHandle create_gpu_timer() override
+    {
+        if (!initialized_) {
+            log(LogLevel::Error, "create_gpu_timer: device not initialized");
+            return kInvalidHandle;
+        }
+        gl::GLFunctions &api = gl::gl();
+        GLuint id = 0;
+        api.GenQueries(1, &id);
+        if (id == 0 || !check_gl_error("create_gpu_timer")) {
+            if (id != 0) api.DeleteQueries(1, &id);
+            while (api.GetError() != GL_NO_ERROR) {
+            }
+            return kInvalidHandle;
+        }
+        const u32 idx = alloc_slot(timers_, timer_free_);
+        timers_[idx - 1] = TimerSlot{id, false, false, true};
+        return idx;
+    }
+
+    void destroy_gpu_timer(GpuTimerHandle h) override
+    {
+        if (!initialized_ || !slot_alive(timers_, h)) {
+            log(LogLevel::Warn, "destroy_gpu_timer: invalid handle %u", static_cast<unsigned>(h));
+            return;
+        }
+        gl::GLFunctions &api = gl::gl();
+        TimerSlot &t = timers_[h - 1];
+        if (t.active || active_timer_ == h) {
+            api.EndQuery(GL_TIME_ELAPSED);
+            active_timer_ = kInvalidHandle;
+            t.active = false;
+        }
+        api.DeleteQueries(1, &t.id);
+        t = TimerSlot{};
+        timer_free_.push_back(h - 1);
+        check_gl_error("destroy_gpu_timer");
+    }
+
+    bool begin_gpu_timer(GpuTimerHandle h) override
+    {
+        if (!initialized_ || !slot_alive(timers_, h)) {
+            log(LogLevel::Error, "begin_gpu_timer: invalid timer handle %u",
+                static_cast<unsigned>(h));
+            return false;
+        }
+        if (active_timer_ != kInvalidHandle || timers_[h - 1].active) {
+            log(LogLevel::Error, "begin_gpu_timer: another gpu timer is already active");
+            return false;
+        }
+        gl::gl().BeginQuery(GL_TIME_ELAPSED, timers_[h - 1].id);
+        if (!check_gl_error("begin_gpu_timer")) return false;
+        timers_[h - 1].active = true;
+        timers_[h - 1].has_result = false;
+        active_timer_ = h;
+        return true;
+    }
+
+    bool end_gpu_timer(GpuTimerHandle h) override
+    {
+        if (!initialized_ || !slot_alive(timers_, h) || active_timer_ != h) {
+            log(LogLevel::Error, "end_gpu_timer: timer %u is not active", static_cast<unsigned>(h));
+            return false;
+        }
+        gl::gl().EndQuery(GL_TIME_ELAPSED);
+        if (!check_gl_error("end_gpu_timer")) return false;
+        timers_[h - 1].active = false;
+        timers_[h - 1].has_result = true;
+        active_timer_ = kInvalidHandle;
+        return true;
+    }
+
+    bool gpu_timer_result_ms(GpuTimerHandle h, f32 &ms_out) override
+    {
+        ms_out = 0.0f;
+        if (!initialized_ || !slot_alive(timers_, h)) {
+            log(LogLevel::Error, "gpu_timer_result_ms: invalid timer handle %u",
+                static_cast<unsigned>(h));
+            return false;
+        }
+        TimerSlot &t = timers_[h - 1];
+        if (t.active || active_timer_ == h) {
+            log(LogLevel::Error, "gpu_timer_result_ms: timer %u is still active",
+                static_cast<unsigned>(h));
+            return false;
+        }
+        if (!t.has_result) {
+            log(LogLevel::Error, "gpu_timer_result_ms: timer %u has no completed result",
+                static_cast<unsigned>(h));
+            return false;
+        }
+        gl::GLFunctions &api = gl::gl();
+        GLuint available = 0;
+        api.GetQueryObjectuiv(t.id, GL_QUERY_RESULT_AVAILABLE, &available);
+        if (!check_gl_error("gpu_timer_result_ms/available")) return false;
+        if (available == 0) {
+            api.Finish();  // 部分驱动需 Finish 才将计时结果标记为可用
+            api.GetQueryObjectuiv(t.id, GL_QUERY_RESULT_AVAILABLE, &available);
+            if (!check_gl_error("gpu_timer_result_ms/available")) return false;
+        }
+        if (available == 0) return false;
+        GLuint64 ns = 0;
+        api.GetQueryObjectui64v(t.id, GL_QUERY_RESULT, &ns);
+        if (!check_gl_error("gpu_timer_result_ms/result")) return false;
+        ms_out = static_cast<f32>(static_cast<f64>(ns) / 1.0e6);
+        return true;
+    }
+
+    bool gpu_timer_result_ms_nonblocking(GpuTimerHandle h, f32 &ms_out) override
+    {
+        ms_out = 0.0f;
+        if (!initialized_ || !slot_alive(timers_, h)) {
+            log(LogLevel::Error, "gpu_timer_result_ms_nonblocking: invalid timer handle %u",
+                static_cast<unsigned>(h));
+            return false;
+        }
+        TimerSlot &t = timers_[h - 1];
+        if (t.active || active_timer_ == h) {
+            log(LogLevel::Error, "gpu_timer_result_ms_nonblocking: timer %u is still active",
+                static_cast<unsigned>(h));
+            return false;
+        }
+        if (!t.has_result) {
+            log(LogLevel::Error,
+                "gpu_timer_result_ms_nonblocking: timer %u has no completed result",
+                static_cast<unsigned>(h));
+            return false;
+        }
+        gl::GLFunctions &api = gl::gl();
+        GLuint available = 0;
+        api.GetQueryObjectuiv(t.id, GL_QUERY_RESULT_AVAILABLE, &available);
+        if (!check_gl_error("gpu_timer_result_ms_nonblocking/available")) return false;
+        if (available == 0) return false;  // 未就绪：不调用 Finish，留给后续帧再查
+        GLuint64 ns = 0;
+        api.GetQueryObjectui64v(t.id, GL_QUERY_RESULT, &ns);
+        if (!check_gl_error("gpu_timer_result_ms_nonblocking/result")) return false;
+        ms_out = static_cast<f32>(static_cast<f64>(ns) / 1.0e6);
+        return true;
+    }
+
 private:
     struct BufferSlot {
         GLuint id = 0;
@@ -1604,11 +2001,27 @@ private:
         GLuint fbo = 0;
         GLuint rbo = 0;
         GLuint color_rbo = 0;
-        TextureHandle color_texture = kInvalidHandle;
+        TextureHandle color_textures[4] = {kInvalidHandle, kInvalidHandle, kInvalidHandle,
+                                           kInvalidHandle};
+        u32 color_count = 0;
+        TextureHandle depth_texture = kInvalidHandle;
         u32 width = 0;
         u32 height = 0;
         TextureFormat format = TextureFormat::RGBA8;
         u32 samples = 1;
+        bool alive = false;
+    };
+
+    struct QuerySlot {
+        GLuint id = 0;
+        bool active = false;
+        bool alive = false;
+    };
+
+    struct TimerSlot {
+        GLuint id = 0;
+        bool active = false;
+        bool has_result = false;
         bool alive = false;
     };
 
@@ -1738,6 +2151,12 @@ private:
     std::vector<u32> framebuffer_free_;
     std::vector<PipelineSlot> pipelines_;
     std::vector<u32> pipeline_free_;
+    std::vector<QuerySlot> queries_;
+    std::vector<u32> query_free_;
+    std::vector<TimerSlot> timers_;
+    std::vector<u32> timer_free_;
+    OcclusionQueryHandle active_query_ = kInvalidHandle;
+    GpuTimerHandle active_timer_ = kInvalidHandle;
     PipelineHandle current_pipeline_ = kInvalidHandle;
     BufferHandle bound_vertex_buffer_ = kInvalidHandle;
     BufferHandle bound_instance_buffer_ = kInvalidHandle;
@@ -1749,6 +2168,7 @@ private:
     u32 max_uniform_buffer_bindings_ = 1;
     u32 max_vertex_attribs_ = 16;
     u32 max_samples_ = 1;
+    u32 max_color_attachments_ = 1;
 };
 
 }  // namespace

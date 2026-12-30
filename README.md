@@ -1,99 +1,118 @@
 # OctaEngine
 
-轻量级三维引擎内核。采用 C++17、OpenGL 3.3 Core 与后端无关 RHI 抽象，运行时配置/脚本语言为自研 qot。当前目标平台为 Windows（Win32 + WGL）。
+轻量级三维引擎内核。**主开发语言为 C++17**，开发者直接用 C++ 引擎 API 开发，无需 qot 或桥 DLL；qot 保留为次选配置/脚本层（配置键提交、白名单命令、逐帧回调覆盖），不拥有资源、场景实体树或 GPU 生命周期。渲染后端为 OpenGL 3.3 Core + 后端无关 RHI 抽象，当前平台为 Windows（Win32 + WGL）。
 
 ## 环境要求
 
-- MinGW-w64（g++ 11.4.0 或兼容版本，支持 C++17）
-- GNU Make（Windows 下命令名为 `mingw32-make`）
-- qot 编译器 `qotc.exe` 及其运行时库 `libqotrt_cpp.a`。默认路径为 `E:/QGuoat-jsq/QGuoat/qotc`，可由 Makefile 变量 `QOT_ROOT`、`QOTC`、`QOT_RUNTIME` 覆盖。
+- MinGW-w64（g++ 11.4.0 或兼容版本，C++17）
+- GNU Make（Windows 下 `mingw32-make`）
+- 静态链接 `-lz`（zlib，用于 zip/gzip 资源包）、`-lwindowscodecs -lole32`（WIC 图像解码）
+- qot 工具链（仅构建 qot 次选模块需要）：默认 `E:/QGuoat-jsq/QGuoat/qotc`，可由 `QOT_ROOT` / `QOTC` / `QOT_RUNTIME` 覆盖
 
 ## 构建
-
-在项目根目录执行：
 
 ```
 mingw32-make clean && mingw32-make
 ```
 
-构建产物：
+产物：
 
-- `bin/octa.exe`：主程序
-- `bin/octa_bridge.dll`：qot 宿主桥 C ABI 动态库
-- `bin/scene_module.dll`：由 `assets/scripts/scene.qot` 生成的 qot 脚本模块。先由 `qotc --emit=cpp --dll` 生成中间源 `build/scene_gen.cpp`，再与 `libqotrt_cpp.a` 链接得到该模块。
-- `bin/scene_module_alt.dll`：由 `assets/scripts/scene_alt.qot` 生成的热重载验证用 ALT 配置模块。
+| 产物 | 说明 |
+| --- | --- |
+| `build/libocta.a` | 引擎内核静态库（配置/命令/帧时钟、完整 ECS、VFS/图像/OBJ/资源注册表、BIH/视锥、Scene/SceneManager/Renderer/DeferredRenderer、编辑器/undo/prefab/UI、.octascene、Win32/GL 后端） |
+| `bin/octa.exe` | 主程序（C++ 主路径 + 可选 qot 次选） |
+| `bin/octa_cpp_demo.exe` | 纯 C++ API 示例，完全不加载 qot/桥 DLL |
+| `bin/octa_bridge.dll` | qot 宿主桥 C ABI 动态库 |
+| `bin/scene_module.dll` / `bin/scene_module_alt.dll` | qot 场景脚本模块（主配置与热重载 ALT 配置） |
 
-`mingw32-make clean` 删除上述产物及 `build/scene_gen.cpp`、`build/scene_alt_gen.cpp`。
+## C++ 主开发入口
 
-## 启动与参数
+`examples/cpp_demo.cpp` 演示了不依赖 qot 的完整用法：
 
-主程序默认从可执行文件所在目录加载 `scene_module.dll` 与 `octa_bridge.dll`，与启动时的工作目录无关。qot 脚本通过 `ffi_load("octa_bridge.dll")` 命中同一桥模块并回传配置；宿主校验必需键及可选键的取值范围后，将配置应用于窗口、相机、纹理与 HDR/MSAA 后处理链。模块加载前会复制到临时文件，源模块文件不被锁定，可在运行中替换/重编。
+```cpp
+octa::app::Engine engine;
+octa::app::EngineDesc desc;
+desc.no_script = true;             // 不加载 qot / octa_bridge.dll
+engine.init(desc);
+engine.config().set_string("window.title", "My Game");
+octa::script::SceneConfig cfg = engine.read_scene_config();
+engine.init_graphics(cfg);
+
+const auto *mesh = engine.resources().get_or_load_mesh("cube", "models/cube.obj");
+const auto *tex  = engine.resources().get_or_load_texture("checker", "textures/checker.png");
+octa::resource::VSlot vs{"mat_front", "textures/checker.png", "textured", 1.0f, {1,1,1,1}};
+engine.resources().get_or_load_material("mat_front", vs);
+
+auto e = engine.scene().create_entity("hero");
+engine.scene().get_mesh_renderer(e)->mesh_name = "cube";
+octa::FrameClock clock;
+while (...) {
+    auto st = clock.tick();
+    engine.resources().poll_changes();
+    engine.run_frame(static_cast<float>(st.time_sec));
+    engine.window().swap_buffers();
+}
+engine.shutdown();
+```
+
+`app::Engine` 单一持有 `ConfigRegistry` / `CommandRegistry` / `FrameClock` / `Vfs` / `ResourceRegistry` / `scene::SceneManager`（默认 `main` 场景）/ `editor::Editor` / `render::LegacyScene` / `render::DeferredRenderer`（按 `render.deferred` 懒初始化）/ `platform::Window` / `rhi::Device` / 可选 `script::SceneRuntime`；所有 GPU 与系统资源以 RAII 成对释放，无全局可变状态。`render.deferred 1` 启用延迟渲染链路（G-buffer MRT 3×RGBA16F + 深度纹理、法线贴图、方向光阴影深度贴图 + 3×3 PCF、≤8 点光源、ACES/Reinhard 合成），`render.shadows` 控制阴影；`Engine::last_gpu_frame_ms()` / `DeferredStats::gpu_ms` 提供 GPU 计时。
+
+## 命令行
 
 ```
-octa [--frames N] [--script PATH] [--hot-reload] [--verify] [--self-test] [--help]
+octa [--frames N] [--script PATH] [--hot-reload] [--verify] [--self-test] [--verify-engine]
+     [--no-script] [--editor] [--cfg PATH] [--scene PATH] [--assets DIR] [--log PATH] [--help]
+octa_cpp_demo [--frames N] [--scene PATH] [--cfg PATH] [--assets DIR] [--help]
 ```
 
 | 参数 | 说明 |
 | --- | --- |
-| `--frames N` | 渲染 N 帧后退出；缺省时运行至窗口关闭或按下 ESC |
-| `--script PATH` | 指定 qot 脚本模块路径；缺省为可执行文件目录下的 `scene_module.dll` |
-| `--hot-reload` | 每帧节流轮询源模块文件指纹，变化时热重载配置与逐帧回调；重载成功后应用新配置（标题/清屏色/相机/转速/纹理格数/离屏尺寸与 MSAA/后处理参数） |
-| `--verify` | 执行确定性渲染与像素回读校验、HDR/MSAA/bloom 效果链、instancing/归一化属性、压缩/浮点纹理与采样器对象、逐帧回调、热重载成功/失败路径、不完整 FBO 强制失败分支与 RHI 负例检查 |
-| `--self-test` | 执行 CPU 侧数学、输入状态与轨道相机断言，不创建窗口 |
-| `--help` | 打印参数说明 |
+| `--frames N` | 渲染 N 帧后退出；缺省运行至窗口关闭或 ESC |
+| `--no-script` | C++ 主路径：完全不加载 qot 与 `octa_bridge.dll` |
+| `--editor` | 配合 `--no-script`：每帧叠加编辑器 UI（工具栏/实体列表/属性面板 + 位图文字）并消费编辑器快捷键（qot 路径忽略并告警） |
+| `--cfg PATH` | 将配置文件读入 `ConfigRegistry`；qot 路径中在脚本配置之后应用并覆盖，热重载后重新应用 |
+| `--scene PATH` | 加载 `.octascene` 场景文件，渲染走 `Scene::build_render_list`（Engine 在图形初始化后加载） |
+| `--assets DIR` | 资源根目录（默认 `<exe>/../assets` 或 `<exe>/assets`，与 cwd 无关；`--verify` 同样生效） |
+| `--log PATH` | 同步写入日志文件（1000 行环形缓冲） |
+| `--script PATH` | qot 脚本模块路径（默认 `<exe>/scene_module.dll`） |
+| `--hot-reload` | 节流轮询源模块文件指纹，变化时重载配置与逐帧回调 |
+| `--verify` | 确定性渲染回读 + RHI 负例 + 资源/BIH/场景/格式/引擎全量校验；配合 `--no-script` 时不加载 qot/桥 DLL，仅跑 C++/GL 断言 |
+| `--verify-engine` | 独立进程内 C++ 图形 + 场景/实体/编辑器/预制体命令成功路径校验（`--verify` 会自动拉起并检查） |
+| `--self-test` | 纯 CPU 数学/配置/命令/帧时钟/BIH/视锥/输入断言，不创建窗口 |
 
-窗口交互：左键拖拽调整轨道相机方位，滚轮调整观察距离，ESC 关闭窗口。窗口尺寸变化时按初始缩放比重建离屏帧缓冲（保留当前 MSAA 档位）。
+## 核心模块
 
-## 目录结构
-
-```
-src/core/       类型定义、日志、数学库、帧级输入状态
-src/platform/   Win32 窗口与 WGL 上下文、路径/临时文件工具
-src/rhi/        后端无关 RHI 接口
-src/rhi/gl/     OpenGL 3.3 Core 实现与 GL 函数加载器
-src/script/     qot 模块宿主、场景运行时（逐帧回调/热重载/配置校验）、宿主桥 DLL 源码
-assets/scripts/ qot 场景脚本（scene.qot 主配置与逐帧回调；scene_alt.qot 热重载 ALT 配置）
-build/          生成的 qot C++ 中间源
-bin/            可执行程序与动态库
-```
-
-## 架构约定
-
-- `src/rhi/rhi.h` 不暴露 OpenGL 或 Win32 类型；句柄、资源描述符与绘制接口均为后端无关定义。
-- 窗口创建、消息循环、上下文管理与缓冲交换由 `platform::Window` 负责；GPU 资源与渲染状态由 `rhi::Device` 负责。
-- GPU 资源以句柄管理，槽位在销毁后可复用；`shutdown()` 按依赖顺序释放全部存活资源。
-- 顶点属性支持 f32 与归一化/整数类型（`Byte/UByte/Short/UShort/Int/UInt` 及 `*Norm` 变体），支持 `instance_divisor` 实例流（`bind_instance_buffer`）与 `draw_instanced` / `draw_indexed_instanced`。
-- 纹理支持 RGB8/RGBA8、RGBA16F/RGBA32F 浮点格式、RGTC1_RED/RGTC2_RG 压缩格式；采样器对象（`create_sampler`/`bind_sampler`）可覆盖纹理自身过滤/环绕参数。
-- 帧缓冲支持 RGBA8/RGB8/RGBA16F/RGBA32F 颜色纹理附件、可选深度、1/2/4/8 倍 MSAA（多重采样 renderbuffer + `resolve_framebuffer` 解析）与 `depth=false` 无深度目标；`FramebufferDesc::force_incomplete` 为验证用测试钩子，强制走 `CheckFramebufferStatus != COMPLETE` 失败与清理分支。
-- 渲染管线为 HDR 多效果链：场景渲染至 RGBA16F 目标（`render.msaa > 1` 时先渲染到多重采样目标再解析），随后亮部提取（半分辨率）→ 水平高斯模糊 → 垂直高斯模糊 → 合成（HDR + bloom → exposure → Reinhard 色调映射 → 暗角）输出默认帧缓冲；全部后处理参数通过 std140 UBO `PostParams` 传递，采样统一使用 Linear+ClampToEdge 采样器对象。
-- 输入状态由平台窗口在 `pump_events()` 中注入 `InputState`，包含按下、边沿、鼠标位移与滚轮增量；窗口失焦时清空状态。
-
-## 配置脚本接口与逐帧回调
-
-`assets/scripts/scene.qot`（以及 `scene_alt.qot`）通过 FFI 调用宿主桥 DLL 的以下导出函数：
-
-| 导出函数 | 作用 |
+| 目录 | 职责 |
 | --- | --- |
-| `octa_bridge_set_sink` | 宿主注册配置/逐帧接收回调 |
-| `octa_bridge_set_number` | 提交数值配置键（主块）或逐帧覆盖键（如 `frame.vignette`） |
-| `octa_bridge_set_string` | 提交字符串配置键 |
-| `octa_bridge_log` | 向宿主转发脚本日志 |
-| `octa_bridge_set_host_number` | 宿主每帧写入 `host.time/host.dt/host.frame_index/host.width/host.height` |
-| `octa_bridge_get_number` | 脚本读取宿主写入的逐帧状态（未设置返回 0） |
+| `src/core/` | 类型、日志（文件+环形缓冲）、数学（`vec2/3/4`、`Aabb`、`Ray`、`Plane`、`mat4::invert`、射线求交、量化向量）、`ConfigRegistry`、`CommandRegistry`、`FrameClock`、`InputState` |
+| `src/platform/` | Win32 窗口与 WGL 上下文、路径/临时文件/默认资源根工具、子进程启动与参数引用转义 |
+| `src/rhi/` / `src/rhi/gl/` | 后端无关 RHI 接口与 GL 3.3 Core 实现（buffer/纹理/采样器/FBO/**MRT 最多 4 颜色附件**/**Depth24 可采样深度纹理附件与深度专用目标**/MSAA/UBO/instancing/像素回读/索引偏移绘制/**遮挡查询**/**GPU 计时查询（阻塞 + 非阻塞结果）**） |
+| `src/ecs/` | 完整 ECS：代际实体、类型化组件池（稳定指针/多组件查询 `each<Ts...>`/`entities_with`）、组件类型注册表、系统调度（优先级/启用/运行计数）、父子层级（防环/子索引）、事件订阅发送 |
+| `src/world/` | `Bih`（步长访问外部顶点、最长轴划分、迭代遍历、Möller–Trumbore）、`Frustum`（5 平面 + near/far、可见性与距离桶）、`CubeWorld`/`.ogz`/`lightmap`/`Pvs` |
+| `src/resource/` | `Vfs`（目录 + zip/gzip 包挂载、路径规范化、CRC32）、`ImageData`（WIC 解 PNG/JPEG/BMP/GIF/TIFF + 自写 TGA，统一为自底向上 RGBA8）、`ObjLoader`（v/vt/vn/f、负索引、`o/g/usemtl` VSlot 分组、ngon 三角化）、`ResourceRegistry`（缓存、占位回退、重载回滚、mtime+size+FNV-1a 轮询；材质可选 `normal_map`/`normal_strength`） |
+| `src/scene/` | `Scene`（底层 `ecs::World`，保留旧 API + `world()`/`world_matrix`/父子层级 + 自定义组件 codec 注册 `register_custom_component`）、稳定 `EntityId`（槽+代际）、`Transform`/组件、`world_bounds`、`build_render_list`（视锥裁剪+排序）、`raycast`（世界变换 + BIH）；`SceneManager`（命名多场景/切换/销毁规则） |
+| `src/editor/` | 编辑器核心：`Editor`（选择/工具/编辑操作自动 undo/快捷键/射线拾取）、`UndoStack` + `SceneState` 精确快照恢复（含自定义 ECS 组件）、`.octaprefab` v2 版本化二进制（mesh/camera/light/animation/instance-group/自定义组件/父子，兼容 v1 读取/CRC）、即时模式 2D UI（`UiDrawList`/5x7 位图字体图集/`UiRenderer` 批渲染/`UiContext` 命中点击） |
+| `src/io/` | `.octascene` v2 版本化二进制格式（magic `OCTA` + version + 32B 头 + 节表 + 小端显式读写 + CRC32，节 `META`/`ENTITIES`/`MATERIALS`；v2 追加 parent/Animation/自定义组件，兼容 v1 读取） |
+| `src/render/` | HDR 场景 + 可选 MSAA 解析，多级 bloom（4 级降采样 1/2→1/16 + 3 级升采样叠加），`post.tonemap`（0=Reinhard、1=ACES Filmic、2=Linear）+ 暗角，std140 UBO `PostParams`；格式回退链、着色器行号诊断、渲染列表消费；`DeferredRenderer`（G-buffer MRT 3×RGBA16F + 深度纹理、法线贴图、阴影深度贴图 + PCF、≤8 点光源、合成；阴影/G-buffer 同时覆盖 `AnimationComponent` 动态网格） |
+| `src/script/` | qot 宿主、C ABI 桥、桥 cvar/命令接入（次选） |
+| `src/app/` / `src/verify/` | `Engine` 门面（多场景、按场景保留 Editor/undo + 渲染模式、Deferred、双计时器非阻塞 GPU 帧计时、共享 cvar 注册/SceneConfig 读写 helper）、demo 场景与自动化验证（含子进程 `--verify-engine`） |
+| `assets/` | `models/cube.obj`（双 VSlot）、`textures/checker.png`（WIC 测试）、`scripts/*.qot` |
 
-必需配置键：`window.title`、`window.width`、`window.height`、`clear.r`、`clear.g`、`clear.b`、`clear.a`、`camera.eye.x`、`camera.eye.y`、`camera.eye.z`、`camera.target.x`、`camera.target.y`、`camera.target.z`、`camera.fov_deg`、`cube.speed`、`texture.cells`、`render.width`、`render.height`、`post.vignette`。可选键：`render.msaa`（1/2/4/8，默认 4）、`post.bloom`（[0,4]，默认 0.75）、`post.threshold`（[0,4]，默认 0.85）、`post.exposure`（[0.05,8]，默认 1.1）。宿主对整数键、尺寸范围、视场角范围、暗角强度、采样数等执行校验；键缺失或取值越界时启动失败并返回非 0。
+## 配置与命令（单一事实源）
 
-逐帧回调约定：模块必须**仅定义一个无捕获闭包**（`scene.qot` 中为 `var on_frame_cb = func(t, dt) -> frame_logic(t, dt);`）。宿主每帧通过 `qot_dll_call` 调用该闭包（索引 0），传入 `t`（秒）与 `dt`（帧间隔秒）：
-- 宿主 → qot：闭包参数，以及脚本通过 `octa_bridge_get_number("host.frame_index")` 等读取的逐帧状态；
-- qot → 宿主：闭包返回值作为立方体转速倍率（夹取到 [0.05,4]），脚本通过 `octa_bridge_set_number("frame.vignette", v)` 写入的 `frame.vignette` 覆盖当前帧暗角强度。
+`ConfigRegistry` 注册 int/float/string/bool 变量，支持 min/max 钳制、ReadOnly、Persist 持久化窗口（`write_cfg`/`exec_cfg`）、Override 栈与 `on_change`。主要 cvar：`window.*`、`clear.*`、`camera.*`、`cube.speed`、`texture.cells`、`render.{width,height,msaa,deferred,shadows}`、`post.{vignette,bloom,threshold,exposure,tonemap}`、`frame.{vignette,cube_speed_mult}`（逐帧覆盖，不落盘）、只读 `engine.version`（`M9`）。
 
-热重载：`SceneRuntime::reload_if_changed` 以源模块文件大小 + FNV-1a 指纹检测变化，加载临时副本、重跑主块并重校验配置；成功则替换模块与配置并递增重载计数，失败（非法/损坏模块或配置校验失败）保留旧模块与旧配置并记录错误。`--verify` 使用 `scene_module_alt.dll` 验证成功重载、失败保持与恢复重载；Demo 加 `--hot-reload` 可在运行中替换 `bin/scene_module.dll` 观察配置热更新。
+`CommandRegistry` 仅暴露白名单命令：`quit`、`echo`、`help`、`config.write`、`config.reload`、`scene.load`、`scene.save`、`scene.create/switch/destroy/list`（多场景）、`texture.reload`、`script.reload`、`entity.create/destroy/move/select`、`editor.undo/redo`、`prefab.save/spawn`（需图形/场景初始化）。签名 `i/f/s/b/v`、引号/转义分词、参数校验；不做 alias/字节码 VM。
+
+## qot 次选接口
+
+`scene.qot` 通过 FFI 调用 `octa_bridge.dll`：`octa_bridge_set_number/string`（写入 `ConfigRegistry`，越界/只读被拒且旧值保留）、`octa_bridge_log`、`octa_bridge_get_number`（读宿主逐帧状态）、`octa_bridge_set_cvar_num/str`、`octa_bridge_get_cvar_num/str`、`octa_bridge_exec`（白名单命令）、`octa_bridge_set_host_number`。逐帧回调约定模块仅定义一个无捕获闭包 `on_frame_cb`，返回转速倍率并可通过 `frame.vignette` 覆盖当前帧暗角（不落盘）。热重载以文件大小 + FNV-1a 指纹检测，失败时保留旧模块与旧配置。qot 路径共用 `ConfigRegistry` 单一事实源，`--cfg` 在脚本配置之后应用并覆盖，热重载后重新应用。
 
 ## 验证
 
-`--self-test` 覆盖矩阵、向量、perspective/ortho/look_at、InputState 边沿与瞬态清理、轨道相机构造及夹取。
-
-`--verify` 覆盖：HDR 目标浮点回读（存在 >1.0 像素）、bloom 亮部提取/模糊能量、合成输出内容/中心亮度/暗角、bloom 开/关亮度差、帧回调覆盖值接入渲染器；qot 双向逐帧回调确定值；instancing + UByteNorm 归一化属性回读；采样器对象 Linear/Repeat/Clamp 与纹理自身 Nearest 参数对比；RGTC1/RGTC2 压缩纹理块采样；RGBA16F/RGBA32F 浮点纹理上传/采样/浮点回读；MSAA 4x 对角三角形边缘中间像素与解析；不完整 FBO 强制失败及清理后渲染；非法属性布局/采样数/压缩纹理参数等 RHI 负例；`depth=false` 无深度目标；320x200 重建在 samples=1 与 samples=4 两种路径；热重载成功/失败/恢复/卸载。
+- `--self-test`：111 项 PASS 断言（数学/输入/轨道相机/配置/命令/帧时钟/日志/随机 BIH 与视锥/骨骼动画/dual-quat/CubeWorld/lightmap/PVS + 完整 ECS 组件池/多组件查询/系统调度/父子层级与防环/事件、`create_entity_reserved` free-list 一致性、Engine 共享 cvar/SceneConfig helper、prefab v2 编解码与损坏拒绝、UI 绘制列表/字体图集/命中测试、undo 栈标签与深度）。
+- `--verify`（qot 模式）：246 项断言；`--no-script --verify`：232 项断言（不加载 qot/桥 DLL，跳过 qot 回调/热重载专属用例）；两者在任意 cwd 下均可通过。覆盖 M5–M9 全部回归与稳固轮新增（`--verify-engine` 子进程 31 项 Engine 图形+命令成功路径、CLI `--scene` 子进程、.octascene v2 parent/Animation/自定义组件与 v1 兼容、unknown codec 拒绝、prefab v2 animation/instance-group/自定义组件与 v1 兼容、undo 快照与 prefab 实例化覆盖自定义组件、deferred 动画阴影 casters、GPU 计时非阻塞结果查询、qot ConfigRegistry 绑定与 `--cfg` 覆盖、进程工具参数引用/空可执行拒绝、资源根 cwd 无关）。
+- `--verify-engine`：独立进程 31 项断言（Engine C++ 初始化/图形/资源/多场景与按场景 Editor undo/场景渲染与 legacy 切换/延迟路径/CLI scene save+load/prefab save+spawn/config.write）。
 
 ## 许可
 

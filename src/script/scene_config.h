@@ -4,7 +4,12 @@
 
 #include <string>
 
-namespace octa::script {
+namespace octa {
+
+class ConfigRegistry;
+class CommandRegistry;
+
+namespace script {
 
 struct SceneConfig {
     std::string title = "OctaEngine";
@@ -43,6 +48,10 @@ public:
     SceneRuntime(const SceneRuntime &) = delete;
     SceneRuntime &operator=(const SceneRuntime &) = delete;
 
+    // 绑定单一事实源配置表与命令表；绑定后脚本写入的键值同步进入 ConfigRegistry，
+    // 并暴露 qot → 宿主的 cvar 读写/白名单命令执行桥。
+    void bind_host(ConfigRegistry *config, CommandRegistry *commands);
+
     bool load(const char *module_path, const char *bridge_path, SceneConfig &out_config);
     // 检测源模块变化并尝试热重载；成功返回 true 并写回新配置，失败保留旧模块/旧配置
     bool reload_if_changed(SceneConfig &out_config);
@@ -67,4 +76,5 @@ private:
 // 兼容旧接口：加载一次配置后卸载模块
 bool load_scene_config(const char *module_path, const char *bridge_path, SceneConfig &out);
 
-}  // namespace octa::script
+}  // namespace script
+}  // namespace octa

@@ -14,12 +14,18 @@
 
 namespace octa::platform {
 
-std::string executable_dir()
+std::string executable_path()
 {
     char buf[MAX_PATH];
-    DWORD len = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return ".";
-    std::string path(buf, len);
+    const DWORD len = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return "";
+    return std::string(buf, len);
+}
+
+std::string executable_dir()
+{
+    const std::string path = executable_path();
+    if (path.empty()) return ".";
     const std::size_t pos = path.find_last_of("\\/");
     if (pos == std::string::npos) return ".";
     if (pos == 0) return path.substr(0, 1);
@@ -44,6 +50,24 @@ std::string absolute_path(const std::string &path)
     const DWORD len = GetFullPathNameA(path.c_str(), needed, buf.data(), nullptr);
     if (len == 0 || len >= needed) return path;
     return std::string(buf.data(), static_cast<std::size_t>(len));
+}
+
+std::string default_assets_dir()
+{
+    const std::string exe_dir = executable_dir();
+    const std::string parent_assets =
+        join_path(join_path(exe_dir, ".."), "assets");
+    const DWORD attrs = GetFileAttributesA(parent_assets.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        return absolute_path(parent_assets);
+    }
+    return absolute_path(join_path(exe_dir, "assets"));
+}
+
+std::string resolve_assets_dir(const std::string &override_dir)
+{
+    if (!override_dir.empty()) return absolute_path(override_dir);
+    return default_assets_dir();
 }
 
 std::string temp_dir()

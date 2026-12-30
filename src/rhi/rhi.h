@@ -11,6 +11,8 @@ using TextureHandle = Handle;
 using SamplerHandle = Handle;
 using PipelineHandle = Handle;
 using FramebufferHandle = Handle;
+using OcclusionQueryHandle = Handle;
+using GpuTimerHandle = Handle;
 
 enum class BufferType : u32 { Vertex, Index, Uniform };
 enum class BufferUsage : u32 { Static, Dynamic, Stream };
@@ -24,8 +26,9 @@ struct BufferDesc {
 enum class IndexType : u32 { U16, U32 };
 
 // RGB8/RGBA8：8-bit 未压缩；RGBA16F/RGBA32F：浮点纹理（data 按 f32 RGBA 解释）；
-// RGTC1_RED/RGTC2_RG：OpenGL 3.3 Core 压缩纹理（4x4 块，8/16 字节，data 为压缩块流）
-enum class TextureFormat : u32 { RGB8, RGBA8, RGBA16F, RGBA32F, RGTC1_RED, RGTC2_RG };
+// RGTC1_RED/RGTC2_RG：OpenGL 3.3 Core 压缩纹理（4x4 块，8/16 字节，data 为压缩块流）；
+// Depth24：24 位深度纹理（不可作为颜色附件，可用作可采样深度附件/阴影贴图）
+enum class TextureFormat : u32 { RGB8, RGBA8, RGBA16F, RGBA32F, RGTC1_RED, RGTC2_RG, Depth24 };
 enum class TextureFilter : u32 { Nearest, Linear };
 enum class TextureWrap : u32 { Repeat, ClampToEdge };
 
@@ -59,6 +62,13 @@ struct FramebufferDesc {
     u32 samples = 1;
     // 测试钩子：故意不挂接附件，强制走 CheckFramebufferStatus != COMPLETE 失败/清理分支
     bool force_incomplete = false;
+    // M9 多渲染目标：颜色附件数量（0=深度专用，1=仅 color_format，2..4=附件 0 用
+    // color_format，附件 i 用 color_formats[i]）；MRT 与 MSAA 组合不支持
+    u32 color_attachment_count = 1;
+    TextureFormat color_formats[4] = {TextureFormat::RGBA8, TextureFormat::RGBA8,
+                                      TextureFormat::RGBA8, TextureFormat::RGBA8};
+    // M9 深度纹理附件：depth_texture=true 时创建内部 Depth24 纹理并暴露 framebuffer_depth_texture
+    bool depth_texture = false;
 };
 
 enum class ShaderStage : u32 { Vertex, Fragment, Compute };
@@ -151,7 +161,10 @@ public:
     // 绑定帧缓冲（kInvalidHandle 绑定默认帧缓冲）；viewport 由调用方设置
     virtual void bind_framebuffer(FramebufferHandle h) = 0;
     // 返回颜色附件纹理句柄，可用于 bind_texture；destroy_framebuffer 后失效；MSAA 目标返回 invalid
-    virtual TextureHandle framebuffer_color_texture(FramebufferHandle h) = 0;
+    // attachment 为颜色附件索引（MRT：0..color_attachment_count-1）
+    virtual TextureHandle framebuffer_color_texture(FramebufferHandle h, u32 attachment = 0) = 0;
+    // 返回深度纹理附件句柄（仅 FramebufferDesc::depth_texture=true 时有效）
+    virtual TextureHandle framebuffer_depth_texture(FramebufferHandle h) = 0;
     // 将 MSAA framebuffer 的颜色解析到普通 framebuffer（要求同尺寸/同格式，src.samples>1，dst.samples==1）
     virtual bool resolve_framebuffer(FramebufferHandle src, FramebufferHandle dst) = 0;
 
@@ -180,16 +193,37 @@ public:
     virtual void set_uniform_mat4(PipelineHandle h, const char *name, const f32 *mat4_col_major) = 0;
 
     virtual void draw(PrimitiveType type, u32 vertex_count) = 0;
-    virtual void draw_indexed(PrimitiveType type, u32 index_count, IndexType index_type) = 0;
+    // index_offset_bytes 为索引缓冲内字节偏移（供 submesh 分段绘制）
+    virtual void draw_indexed(PrimitiveType type, u32 index_count, IndexType index_type,
+                              u32 index_offset_bytes = 0) = 0;
     virtual void draw_instanced(PrimitiveType type, u32 vertex_count, u32 instance_count) = 0;
     virtual void draw_indexed_instanced(PrimitiveType type, u32 index_count, IndexType index_type,
-                                        u32 instance_count) = 0;
+                                        u32 instance_count, u32 index_offset_bytes = 0) = 0;
 
     // 从当前绑定的 framebuffer 读取 RGBA8 像素（左下原点）；out_size 必须 >= width*height*4
     virtual bool read_pixels(u32 x, u32 y, u32 width, u32 height, u8 *rgba_out, u32 out_size) = 0;
     // 读取 RGBA 浮点像素（用于 HDR/浮点 FBO 验证）；out_size_bytes 必须 >= width*height*16
     virtual bool read_pixels_f32(u32 x, u32 y, u32 width, u32 height, f32 *rgba_out,
                                  u32 out_size_bytes) = 0;
+
+    // 遮挡查询：统计 begin..end 之间实际通过深度测试的样本数
+    virtual OcclusionQueryHandle create_occlusion_query() = 0;
+    virtual void destroy_occlusion_query(OcclusionQueryHandle h) = 0;
+    virtual bool begin_occlusion_query(OcclusionQueryHandle h) = 0;
+    virtual bool end_occlusion_query(OcclusionQueryHandle h) = 0;
+    // 查询结果已就绪且句柄有效时返回 true 并写入 samples_out；未就绪返回 false（非错误）
+    virtual bool occlusion_query_result(OcclusionQueryHandle h, u32 &samples_out) = 0;
+
+    // GPU 计时查询（GL_TIME_ELAPSED）：begin..end 之间的 GPU 耗时（毫秒，非负）
+    virtual GpuTimerHandle create_gpu_timer() = 0;
+    virtual void destroy_gpu_timer(GpuTimerHandle h) = 0;
+    virtual bool begin_gpu_timer(GpuTimerHandle h) = 0;
+    virtual bool end_gpu_timer(GpuTimerHandle h) = 0;
+    // 结果就绪返回 true 并写入 ms_out；未结束/未就绪/非法句柄返回 false
+    virtual bool gpu_timer_result_ms(GpuTimerHandle h, f32 &ms_out) = 0;
+    // 非阻塞查询：结果已就绪返回 true 并写 ms_out；尚未就绪返回 false（不阻塞、不报错）；
+    // 非法/未结束/无结果句柄仍返回 false 并记录错误
+    virtual bool gpu_timer_result_ms_nonblocking(GpuTimerHandle h, f32 &ms_out) = 0;
 };
 
 }  // namespace octa::rhi

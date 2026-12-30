@@ -81,6 +81,7 @@ struct GLFunctions {
     void(APIENTRY *SamplerParameteri)(GLuint, GLenum, GLint) = nullptr;
 
     void(APIENTRY *DrawBuffers)(GLsizei, const GLenum *) = nullptr;
+    void(APIENTRY *ReadBuffer)(GLenum) = nullptr;
     void(APIENTRY *GenFramebuffers)(GLsizei, GLuint *) = nullptr;
     void(APIENTRY *BindFramebuffer)(GLenum, GLuint) = nullptr;
     void(APIENTRY *DeleteFramebuffers)(GLsizei, const GLuint *) = nullptr;
@@ -103,6 +104,14 @@ struct GLFunctions {
     void(APIENTRY *Uniform4f)(GLint, GLfloat, GLfloat, GLfloat, GLfloat) = nullptr;
     void(APIENTRY *UniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat *) = nullptr;
     void(APIENTRY *ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *) = nullptr;
+    void(APIENTRY *Flush)(void) = nullptr;
+    void(APIENTRY *Finish)(void) = nullptr;
+    void(APIENTRY *GenQueries)(GLsizei, GLuint *) = nullptr;
+    void(APIENTRY *DeleteQueries)(GLsizei, const GLuint *) = nullptr;
+    void(APIENTRY *BeginQuery)(GLenum, GLuint) = nullptr;
+    void(APIENTRY *EndQuery)(GLenum) = nullptr;
+    void(APIENTRY *GetQueryObjectuiv)(GLuint, GLenum, GLuint *) = nullptr;
+    void(APIENTRY *GetQueryObjectui64v)(GLuint, GLenum, GLuint64 *) = nullptr;
 };
 
 GLFunctions &gl();

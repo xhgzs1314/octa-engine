@@ -1,5 +1,7 @@
 #include "script/scene_config.h"
 
+#include "core/command.h"
+#include "core/config.h"
 #include "core/log.h"
 #include "platform/paths.h"
 #include "script/qot_host.h"
@@ -14,6 +16,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <string>
@@ -25,10 +28,17 @@ namespace {
 using SinkFn = void (*)(int kind, const char *key, double num, const char *str, void *user);
 using SetSinkFn = void (*)(SinkFn sink, void *user);
 using SetHostNumberFn = void (*)(const char *key, double value);
+using CvarNumFn = double (*)(const char *key, void *user);
+using CvarStrFn = int (*)(const char *key, char *buf, int cap, void *user);
+using ExecFn = int (*)(const char *cmd, void *user);
+using SetCvarGettersFn = void (*)(CvarNumFn, CvarStrFn, void *);
+using SetExecFn = void (*)(ExecFn, void *);
 
 constexpr int kKindNumber = 0;
 constexpr int kKindString = 1;
 constexpr int kKindLog = 2;
+constexpr int kKindCvarNum = 3;
+constexpr int kKindCvarStr = 4;
 
 // 进程内全局递增，保证多个 SceneRuntime 实例（主运行时 + verify 热重载测试）临时副本路径不冲突
 u32 g_script_temp_counter = 0;
@@ -210,6 +220,10 @@ struct SceneRuntime::Impl {
     HMODULE bridge = nullptr;
     SetSinkFn set_sink = nullptr;
     SetHostNumberFn set_host_number = nullptr;
+    SetCvarGettersFn set_cvar_getters = nullptr;
+    SetExecFn set_exec = nullptr;
+    ConfigRegistry *config = nullptr;
+    CommandRegistry *commands = nullptr;
     std::unique_ptr<QotHost> host;
     std::string loaded_temp_path;
     u64 source_fingerprint = 0;
@@ -227,14 +241,53 @@ struct SceneRuntime::Impl {
             return;
         }
         Collector &c = *impl->active_collector;
-        if (kind == kKindNumber) {
-            if (key) c.numbers[key] = num;
-        } else if (kind == kKindString) {
-            if (key) c.strings[key] = str ? str : "";
-        } else if (kind == kKindLog) {
+        if (kind == kKindLog) {
             ++c.log_count;
             log(LogLevel::Info, "[qot] %s", str ? str : "(null)");
+            return;
         }
+        if (!key) return;
+        if (kind == kKindNumber || kind == kKindCvarNum) {
+            c.numbers[key] = num;
+            if (impl->config) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "%.9g", num);
+                impl->config->set_from_string(key, buf);
+            }
+        } else if (kind == kKindString || kind == kKindCvarStr) {
+            const std::string value = str ? str : "";
+            c.strings[key] = value;
+            if (impl->config) impl->config->set_from_string(key, value.c_str());
+        }
+    }
+
+    static double bridge_cvar_num(const char *key, void *user)
+    {
+        auto *impl = static_cast<Impl *>(user);
+        if (!impl || !impl->config || !key) return 0.0;
+        f64 v = 0.0;
+        return impl->config->get_double(key, v) ? v : 0.0;
+    }
+
+    static int bridge_cvar_str(const char *key, char *buf, int cap, void *user)
+    {
+        auto *impl = static_cast<Impl *>(user);
+        if (!impl || !impl->config || !key || !buf || cap <= 0) return 0;
+        std::string s = impl->config->get_as_string(key);
+        if (s.empty()) return 0;
+        const int n = static_cast<int>(s.size()) < cap - 1
+            ? static_cast<int>(s.size()) : cap - 1;
+        std::memcpy(buf, s.c_str(), static_cast<std::size_t>(n));
+        buf[n] = '\0';
+        return n;
+    }
+
+    static int bridge_exec(const char *cmd, void *user)
+    {
+        auto *impl = static_cast<Impl *>(user);
+        if (!impl || !impl->commands || !cmd) return -1;
+        std::string out;
+        return impl->commands->execute(cmd, out) ? 0 : 1;
     }
 };
 
@@ -252,11 +305,20 @@ bool SceneRuntime::loaded() const
     return impl_ && impl_->host && impl_->host->loaded();
 }
 
+void SceneRuntime::bind_host(ConfigRegistry *config, CommandRegistry *commands)
+{
+    if (!impl_) return;
+    impl_->config = config;
+    impl_->commands = commands;
+}
+
 void SceneRuntime::unload()
 {
     if (!impl_) return;
     Impl &d = *impl_;
     if (d.set_sink && d.bridge) d.set_sink(nullptr, nullptr);
+    if (d.set_cvar_getters && d.bridge) d.set_cvar_getters(nullptr, nullptr, nullptr);
+    if (d.set_exec && d.bridge) d.set_exec(nullptr, nullptr);
     if (d.host) {
         d.host->unload_module();
         d.host.reset();
@@ -271,6 +333,8 @@ void SceneRuntime::unload()
     }
     d.set_sink = nullptr;
     d.set_host_number = nullptr;
+    d.set_cvar_getters = nullptr;
+    d.set_exec = nullptr;
     d.source_fingerprint = 0;
     d.has_fingerprint = false;
     d.active_collector = nullptr;
@@ -305,12 +369,22 @@ bool SceneRuntime::load(const char *module_path, const char *bridge_path, SceneC
         reinterpret_cast<void *>(GetProcAddress(d.bridge, "octa_bridge_set_sink")));
     d.set_host_number = reinterpret_cast<SetHostNumberFn>(
         reinterpret_cast<void *>(GetProcAddress(d.bridge, "octa_bridge_set_host_number")));
-    if (!d.set_sink || !d.set_host_number) {
+    d.set_cvar_getters = reinterpret_cast<SetCvarGettersFn>(
+        reinterpret_cast<void *>(GetProcAddress(d.bridge, "octa_bridge_set_cvar_getters")));
+    d.set_exec = reinterpret_cast<SetExecFn>(
+        reinterpret_cast<void *>(GetProcAddress(d.bridge, "octa_bridge_set_exec_fn")));
+    if (!d.set_sink || !d.set_host_number || !d.set_cvar_getters || !d.set_exec) {
         log(LogLevel::Error,
-            "qot runtime: bridge DLL missing exports (set_sink=%s set_host_number=%s)",
-            d.set_sink ? "ok" : "missing", d.set_host_number ? "ok" : "missing");
+            "qot runtime: bridge DLL missing exports (set_sink=%s set_host_number=%s "
+            "set_cvar_getters=%s set_exec=%s)",
+            d.set_sink ? "ok" : "missing", d.set_host_number ? "ok" : "missing",
+            d.set_cvar_getters ? "ok" : "missing", d.set_exec ? "ok" : "missing");
         unload();
         return false;
+    }
+    if (d.config || d.commands) {
+        d.set_cvar_getters(&Impl::bridge_cvar_num, &Impl::bridge_cvar_str, &d);
+        d.set_exec(&Impl::bridge_exec, &d);
     }
 
     bool fp_ok = false;

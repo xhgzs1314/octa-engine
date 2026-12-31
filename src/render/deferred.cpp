@@ -221,10 +221,163 @@ const rhi::VertexAttribute kMeshAttrs[3] = {
     {2, 2, 24, rhi::VertexAttribType::Float, 0},
 };
 
+// 实例化布局：32 字节顶点流 + 96 字节实例流（mat4 列 loc3..6，tint loc7，params loc8）
+const rhi::VertexAttribute kMeshInstancedAttrs[9] = {
+    {0, 3, 0, rhi::VertexAttribType::Float, 0},
+    {1, 3, 12, rhi::VertexAttribType::Float, 0},
+    {2, 2, 24, rhi::VertexAttribType::Float, 0},
+    {3, 4, 0, rhi::VertexAttribType::Float, 1},
+    {4, 4, 16, rhi::VertexAttribType::Float, 1},
+    {5, 4, 32, rhi::VertexAttribType::Float, 1},
+    {6, 4, 48, rhi::VertexAttribType::Float, 1},
+    {7, 4, 64, rhi::VertexAttribType::Float, 1},
+    {8, 4, 80, rhi::VertexAttribType::Float, 1},
+};
+
+const char *kDeferredShadowInstancedVertexShader = R"GLSL(
+#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 3) in mat4 aModel;
+uniform mat4 uLightViewProj;
+void main()
+{
+    gl_Position = uLightViewProj * aModel * vec4(aPos, 1.0);
+}
+)GLSL";
+
+const char *kDeferredGBufferInstancedVertexShader = R"GLSL(
+#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUV;
+layout(location = 3) in mat4 aModel;
+layout(location = 7) in vec4 aTint;
+layout(location = 8) in vec4 aParams;
+uniform mat4 uViewProj;
+out vec3 vWorldPos;
+out vec3 vNormal;
+out vec2 vUV;
+out vec4 vTint;
+out float vEmissive;
+void main()
+{
+    vec4 wp = aModel * vec4(aPos, 1.0);
+    vWorldPos = wp.xyz;
+    vNormal = mat3(aModel) * aNormal;
+    vUV = aUV;
+    vTint = aTint;
+    vEmissive = aParams.x;
+    gl_Position = uViewProj * wp;
+}
+)GLSL";
+
+const char *kDeferredGBufferInstancedFragmentShader = R"GLSL(
+#version 330 core
+in vec3 vWorldPos;
+in vec3 vNormal;
+in vec2 vUV;
+in vec4 vTint;
+in float vEmissive;
+uniform sampler2D uAlbedo;
+uniform int uHasTexture;
+uniform sampler2D uNormalMap;
+uniform int uHasNormalMap;
+uniform float uNormalStrength;
+uniform vec4 uTint;
+uniform float uEmissive;
+layout(location = 0) out vec4 gAlbedo;
+layout(location = 1) out vec4 gNormal;
+layout(location = 2) out vec4 gAux;
+void main()
+{
+    vec4 base = uHasTexture == 1 ? texture(uAlbedo, vUV) : vec4(1.0);
+    base *= uTint * vTint;
+    vec3 N = normalize(vNormal);
+    if (uHasNormalMap == 1) {
+        vec3 nm = texture(uNormalMap, vUV).xyz * 2.0 - 1.0;
+        nm.xy *= uNormalStrength;
+        vec3 dp1 = dFdx(vWorldPos);
+        vec3 dp2 = dFdy(vWorldPos);
+        vec2 duv1 = dFdx(vUV);
+        vec2 duv2 = dFdy(vUV);
+        vec3 T = dp1 * duv2.y - dp2 * duv1.y;
+        vec3 B = cross(N, T);
+        float tl = length(T);
+        float bl = length(B);
+        if (tl > 1e-6 && bl > 1e-6) {
+            T /= tl;
+            B /= bl;
+            vec3 nmv = vec3(nm.xy, max(nm.z, 0.05));
+            N = normalize(mat3(T, B, N) * normalize(nmv));
+        }
+    }
+    gAlbedo = vec4(base.rgb, base.a);
+    gNormal = vec4(N, uHasNormalMap == 1 ? 1.0 : 0.0);
+    gAux = vec4(base.rgb * (uEmissive * vEmissive), 1.0);
+}
+)GLSL";
+
+const rhi::VertexAttribute kCubeAttrs[4] = {
+    {0, 3, 0, rhi::VertexAttribType::Float, 0},
+    {1, 3, 12, rhi::VertexAttribType::Float, 0},
+    {2, 2, 24, rhi::VertexAttribType::Float, 0},
+    {3, 2, 32, rhi::VertexAttribType::Float, 0},
+};
+
 const rhi::VertexAttribute kFullscreenAttrs[2] = {
     {0, 2, 0, rhi::VertexAttribType::Float, 0},
     {1, 2, 8, rhi::VertexAttribType::Float, 0},
 };
+
+const char *kCubeShadowVertexShader = R"GLSL(
+#version 330 core
+layout(location = 0) in vec3 aPos;
+uniform mat4 uLightViewProj;
+void main() { gl_Position = uLightViewProj * vec4(aPos, 1.0); }
+)GLSL";
+
+const char *kCubeGBufferVertexShader = R"GLSL(
+#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUV;
+layout(location = 3) in vec2 aLmUV;
+uniform mat4 uMVP;
+uniform mat4 uView;
+out vec3 vNormal;
+out vec2 vUV;
+out vec2 vLmUV;
+void main()
+{
+    vNormal = mat3(uView) * aNormal;
+    vUV = aUV;
+    vLmUV = aLmUV;
+    gl_Position = uMVP * vec4(aPos, 1.0);
+}
+)GLSL";
+
+const char *kCubeGBufferFragmentShader = R"GLSL(
+#version 330 core
+in vec3 vNormal;
+in vec2 vUV;
+in vec2 vLmUV;
+uniform sampler2D uTexture;
+uniform int uHasTexture;
+uniform sampler2D uLightmap;
+uniform int uHasLightmap;
+uniform vec4 uTint;
+layout(location = 0) out vec4 oAlbedo;
+layout(location = 1) out vec4 oNormal;
+layout(location = 2) out vec4 oAux;
+void main()
+{
+    vec4 base = uHasTexture == 1 ? texture(uTexture, vUV) : vec4(1.0);
+    vec3 lm = uHasLightmap == 1 ? texture(uLightmap, vLmUV).rgb : vec3(0.75);
+    oAlbedo = vec4(base.rgb * uTint.rgb * lm, 1.0);
+    oNormal = vec4(normalize(vNormal) * 0.5 + 0.5, 1.0);
+    oAux = vec4(0.0, 0.0, 0.0, 1.0);
+}
+)GLSL";
 
 // 延迟路径消费的网格名：MeshRendererComponent 或 AnimationComponent（动态网格）
 const std::string *deferred_mesh_name(const scene::Scene &scene, scene::EntityId id)
@@ -236,6 +389,37 @@ const std::string *deferred_mesh_name(const scene::Scene &scene, scene::EntityId
         if (!anim->mesh_name.empty()) return &anim->mesh_name;
     }
     return nullptr;
+}
+
+bool create_cube_gpu_buffers(rhi::Device &device, const DeferredCubeBinding &b,
+                             world::LightmappedCubeMesh &mesh,
+                             rhi::BufferHandle &vbo, rhi::BufferHandle &ibo)
+{
+    vbo = ibo = kInvalidHandle;
+    if (!b.enabled()) return false;
+    const world::LightmapSet empty_lm;
+    if (!world::build_lightmapped_cube_mesh(*b.world,
+                                            b.lightmaps ? *b.lightmaps : empty_lm,
+                                            mesh, 1.0f, b.pvs, b.eye)) {
+        return false;
+    }
+    rhi::BufferDesc vd{};
+    vd.type = rhi::BufferType::Vertex;
+    vd.usage = rhi::BufferUsage::Static;
+    vd.size_bytes = static_cast<u32>(mesh.vertices.size() * sizeof(world::CubeVertex));
+    vbo = device.create_buffer(vd, mesh.vertices.data());
+    if (vbo == kInvalidHandle) return false;
+    rhi::BufferDesc id{};
+    id.type = rhi::BufferType::Index;
+    id.usage = rhi::BufferUsage::Static;
+    id.size_bytes = static_cast<u32>(mesh.indices.size() * sizeof(u32));
+    ibo = device.create_buffer(id, mesh.indices.data());
+    if (ibo == kInvalidHandle) {
+        device.destroy_buffer(vbo);
+        vbo = kInvalidHandle;
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -364,8 +548,26 @@ bool DeferredRenderer::init(rhi::Device &device, u32 width, u32 height, u32 shad
     composite_pipeline_ = make_pipeline(device, kDeferredCompositeVertexShader,
                                         kDeferredCompositeFragmentShader, kFullscreenAttrs, 2, 16,
                                         false, false, false, false);
+    cube_shadow_pipeline_ = make_pipeline(device, kCubeShadowVertexShader,
+                                          kDeferredShadowFragmentShader, kCubeAttrs, 1, 40,
+                                          true, true, false, false);
+    cube_gbuffer_pipeline_ = make_pipeline(device, kCubeGBufferVertexShader,
+                                           kCubeGBufferFragmentShader, kCubeAttrs, 4, 40,
+                                           true, true, true, false);
+    shadow_instanced_pipeline_ = make_pipeline(device, kDeferredShadowInstancedVertexShader,
+                                               kDeferredShadowFragmentShader,
+                                               kMeshInstancedAttrs, 9, 32, true, true,
+                                               false, false, nullptr, 0, 96);
+    gbuffer_instanced_pipeline_ = make_pipeline(device,
+                                                kDeferredGBufferInstancedVertexShader,
+                                                kDeferredGBufferInstancedFragmentShader,
+                                                kMeshInstancedAttrs, 9, 32, true, true,
+                                                true, false, nullptr, 0, 96);
     if (shadow_pipeline_ == kInvalidHandle || gbuffer_pipeline_ == kInvalidHandle ||
-        lighting_pipeline_ == kInvalidHandle || composite_pipeline_ == kInvalidHandle) {
+        lighting_pipeline_ == kInvalidHandle || composite_pipeline_ == kInvalidHandle ||
+        cube_shadow_pipeline_ == kInvalidHandle || cube_gbuffer_pipeline_ == kInvalidHandle ||
+        shadow_instanced_pipeline_ == kInvalidHandle ||
+        gbuffer_instanced_pipeline_ == kInvalidHandle) {
         log(LogLevel::Error, "deferred: failed to create pipelines");
         shutdown(device);
         return false;
@@ -388,6 +590,17 @@ bool DeferredRenderer::init(rhi::Device &device, u32 width, u32 height, u32 shad
         return false;
     }
 
+    rhi::BufferDesc ivd{};
+    ivd.type = rhi::BufferType::Vertex;
+    ivd.usage = rhi::BufferUsage::Dynamic;
+    ivd.size_bytes = sizeof(scene::InstanceItem) * scene::kInstanceChunkSize;
+    instance_vbo_ = device.create_buffer(ivd, nullptr);
+    if (instance_vbo_ == kInvalidHandle) {
+        log(LogLevel::Error, "deferred: failed to create instance buffer");
+        shutdown(device);
+        return false;
+    }
+
     if (!create_targets(device)) {
         shutdown(device);
         return false;
@@ -405,13 +618,21 @@ void DeferredRenderer::shutdown(rhi::Device &device)
         device.destroy_buffer(fullscreen_vbo_);
         fullscreen_vbo_ = kInvalidHandle;
     }
-    const rhi::PipelineHandle pipes[4] = {shadow_pipeline_, gbuffer_pipeline_, lighting_pipeline_,
-                                          composite_pipeline_};
+    if (instance_vbo_ != kInvalidHandle) {
+        device.destroy_buffer(instance_vbo_);
+        instance_vbo_ = kInvalidHandle;
+    }
+    const rhi::PipelineHandle pipes[8] = {shadow_pipeline_, gbuffer_pipeline_,
+                                          lighting_pipeline_, composite_pipeline_,
+                                          cube_shadow_pipeline_, cube_gbuffer_pipeline_,
+                                          shadow_instanced_pipeline_,
+                                          gbuffer_instanced_pipeline_};
     for (rhi::PipelineHandle p : pipes) {
         if (p != kInvalidHandle) device.destroy_pipeline(p);
     }
     shadow_pipeline_ = gbuffer_pipeline_ = lighting_pipeline_ = composite_pipeline_ =
-        kInvalidHandle;
+        cube_shadow_pipeline_ = cube_gbuffer_pipeline_ = shadow_instanced_pipeline_ =
+            gbuffer_instanced_pipeline_ = kInvalidHandle;
     initialized_ = false;
 }
 
@@ -491,7 +712,8 @@ void DeferredRenderer::compute_light_matrix(const scene::Scene &scene, const Def
 }
 
 bool DeferredRenderer::render_shadow(rhi::Device &device, const scene::Scene &scene,
-                                     const DeferredConfig &cfg, DeferredStats *stats)
+                                     const DeferredConfig &cfg, DeferredStats *stats,
+                                     const std::vector<scene::InstanceBatch> *instances)
 {
     if (!initialized_) return false;
     compute_light_matrix(scene, cfg);
@@ -517,6 +739,54 @@ bool DeferredRenderer::render_shadow(rhi::Device &device, const scene::Scene &sc
             ++draws;
         }
     }
+    if (instances && instance_vbo_ != kInvalidHandle) {
+        device.bind_pipeline(shadow_instanced_pipeline_);
+        device.set_uniform_mat4(shadow_instanced_pipeline_, "uLightViewProj",
+                                light_view_proj_.m);
+        for (const scene::InstanceBatch &batch : *instances) {
+            if (batch.instances.empty()) continue;
+            const resource::MeshResource *mesh = scene.registry().find_mesh(batch.mesh_name);
+            if (!mesh || mesh->vbo == kInvalidHandle || mesh->ibo == kInvalidHandle ||
+                batch.submesh_index >= mesh->cpu.submeshes.size()) {
+                continue;
+            }
+            const auto &sub = mesh->cpu.submeshes[batch.submesh_index];
+            const u32 total = static_cast<u32>(batch.instances.size());
+            for (u32 first = 0; first < total; first += scene::kInstanceChunkSize) {
+                const u32 count = std::min(scene::kInstanceChunkSize, total - first);
+                if (!device.update_buffer(instance_vbo_, batch.instances.data() + first,
+                                          count * static_cast<u32>(sizeof(scene::InstanceItem)),
+                                          0)) {
+                    break;
+                }
+                device.bind_vertex_buffer(mesh->vbo);
+                device.bind_instance_buffer(instance_vbo_);
+                device.bind_index_buffer(mesh->ibo);
+                device.draw_indexed_instanced(rhi::PrimitiveType::Triangles, sub.index_count,
+                                              rhi::IndexType::U32, count,
+                                              sub.index_offset * sizeof(u32));
+                ++draws;
+            }
+        }
+        device.bind_pipeline(shadow_pipeline_);
+    }
+    if (cube_binding_.enabled()) {
+        world::LightmappedCubeMesh cm;
+        rhi::BufferHandle vbo, ibo;
+        if (create_cube_gpu_buffers(device, cube_binding_, cm, vbo, ibo)) {
+            device.bind_pipeline(cube_shadow_pipeline_);
+            device.bind_vertex_buffer(vbo);
+            device.bind_index_buffer(ibo);
+            device.set_uniform_mat4(cube_shadow_pipeline_, "uLightViewProj", light_view_proj_.m);
+            for (const auto &sub : cm.submeshes) {
+                device.draw_indexed(rhi::PrimitiveType::Triangles, sub.index_count,
+                                    rhi::IndexType::U32, sub.index_offset * sizeof(u32));
+                ++draws;
+            }
+            device.destroy_buffer(ibo);
+            device.destroy_buffer(vbo);
+        }
+    }
     device.bind_framebuffer(kInvalidHandle);
     if (stats) {
         stats->shadow_size = shadow_size_;
@@ -528,7 +798,8 @@ bool DeferredRenderer::render_shadow(rhi::Device &device, const scene::Scene &sc
 bool DeferredRenderer::render_gbuffer(rhi::Device &device, const scene::Scene &scene,
                                       const world::Frustum &frustum, const vec3 &eye,
                                       const mat4 &view, const mat4 &proj,
-                                      const DeferredConfig &cfg, DeferredStats *stats)
+                                      const DeferredConfig &cfg, DeferredStats *stats,
+                                      const std::vector<scene::InstanceBatch> *instances)
 {
     if (!initialized_) return false;
     const mat4 view_proj = proj * view;
@@ -539,15 +810,6 @@ bool DeferredRenderer::render_gbuffer(rhi::Device &device, const scene::Scene &s
     device.bind_framebuffer(gbuffer_fbo_);
     device.set_viewport(0, 0, width_, height_);
     device.clear(cfg.clear_color[0], cfg.clear_color[1], cfg.clear_color[2], cfg.clear_color[3]);
-    if (items.empty()) {
-        device.bind_framebuffer(kInvalidHandle);
-        if (stats) {
-            stats->gbuffer_attachments = 3;
-            stats->geometry_draws = 0;
-            stats->normal_mapped = 0;
-        }
-        return true;
-    }
     device.bind_pipeline(gbuffer_pipeline_);
     device.bind_sampler(0, kInvalidHandle);
     device.bind_sampler(1, kInvalidHandle);
@@ -592,6 +854,102 @@ bool DeferredRenderer::render_gbuffer(rhi::Device &device, const scene::Scene &s
                             sub.index_offset * sizeof(u32));
         ++draws;
         if (has_nmap) ++normal_mapped;
+    }
+    if (instances && instance_vbo_ != kInvalidHandle) {
+        device.bind_pipeline(gbuffer_instanced_pipeline_);
+        device.set_uniform_mat4(gbuffer_instanced_pipeline_, "uViewProj", view_proj.m);
+        device.set_uniform_i32(gbuffer_instanced_pipeline_, "uAlbedo", 0);
+        device.set_uniform_i32(gbuffer_instanced_pipeline_, "uNormalMap", 1);
+        for (const scene::InstanceBatch &batch : *instances) {
+            if (batch.instances.empty()) continue;
+            const resource::MeshResource *mesh = scene.registry().find_mesh(batch.mesh_name);
+            if (!mesh || mesh->vbo == kInvalidHandle || mesh->ibo == kInvalidHandle ||
+                batch.submesh_index >= mesh->cpu.submeshes.size()) {
+                continue;
+            }
+            const auto &sub = mesh->cpu.submeshes[batch.submesh_index];
+            const resource::MaterialResource *mat =
+                scene.registry().find_material(batch.material_name);
+            const bool has_tex = mat && mat->texture != kInvalidHandle &&
+                                 batch.pipeline_kind != "solid" &&
+                                 batch.pipeline_kind != "panel";
+            const bool has_nmap = cfg.normal_maps && mat &&
+                                  mat->normal_texture != kInvalidHandle;
+            vec4 tint = batch.tint;
+            if (mat) {
+                tint.x *= mat->slot.tint.x;
+                tint.y *= mat->slot.tint.y;
+                tint.z *= mat->slot.tint.z;
+                tint.w *= mat->slot.tint.w;
+            }
+            const f32 emissive = (mat ? mat->slot.emissive : 1.0f) *
+                                 (batch.emissive ? batch.emissive_scale : 1.0f);
+
+            device.bind_texture(0, has_tex ? mat->texture : kInvalidHandle);
+            device.bind_texture(1, has_nmap ? mat->normal_texture : kInvalidHandle);
+            device.set_uniform_vec4(gbuffer_instanced_pipeline_, "uTint", tint.x, tint.y,
+                                    tint.z, tint.w);
+            device.set_uniform_f32(gbuffer_instanced_pipeline_, "uEmissive",
+                                   std::max(emissive - 1.0f, 0.0f));
+            device.set_uniform_i32(gbuffer_instanced_pipeline_, "uHasTexture",
+                                   has_tex ? 1 : 0);
+            device.set_uniform_i32(gbuffer_instanced_pipeline_, "uHasNormalMap",
+                                   has_nmap ? 1 : 0);
+            device.set_uniform_f32(gbuffer_instanced_pipeline_, "uNormalStrength",
+                                   mat ? mat->slot.normal_strength : 1.0f);
+            const u32 total = static_cast<u32>(batch.instances.size());
+            for (u32 first = 0; first < total; first += scene::kInstanceChunkSize) {
+                const u32 count = std::min(scene::kInstanceChunkSize, total - first);
+                if (!device.update_buffer(instance_vbo_, batch.instances.data() + first,
+                                          count * static_cast<u32>(sizeof(scene::InstanceItem)),
+                                          0)) {
+                    break;
+                }
+                device.bind_vertex_buffer(mesh->vbo);
+                device.bind_instance_buffer(instance_vbo_);
+                device.bind_index_buffer(mesh->ibo);
+                device.draw_indexed_instanced(rhi::PrimitiveType::Triangles, sub.index_count,
+                                              rhi::IndexType::U32, count,
+                                              sub.index_offset * sizeof(u32));
+                ++draws;
+            }
+            if (has_nmap) ++normal_mapped;
+        }
+        device.bind_pipeline(gbuffer_pipeline_);
+    }
+    if (cube_binding_.enabled()) {
+        world::LightmappedCubeMesh cm;
+        rhi::BufferHandle vbo, ibo;
+        if (create_cube_gpu_buffers(device, cube_binding_, cm, vbo, ibo)) {
+            device.bind_pipeline(cube_gbuffer_pipeline_);
+            device.bind_vertex_buffer(vbo);
+            device.bind_index_buffer(ibo);
+            device.set_uniform_mat4(cube_gbuffer_pipeline_, "uMVP", view_proj.m);
+            device.set_uniform_mat4(cube_gbuffer_pipeline_, "uView", view.m);
+            device.set_uniform_i32(cube_gbuffer_pipeline_, "uHasTexture", 0);
+            device.set_uniform_i32(cube_gbuffer_pipeline_, "uTexture", 0);
+            device.set_uniform_vec4(cube_gbuffer_pipeline_, "uTint",
+                                    1.0f, 1.0f, 1.0f, 1.0f);
+            for (const auto &sub : cm.submeshes) {
+                bool has_lm = false;
+                if (cube_binding_.lightmap_textures &&
+                    sub.atlas_id < cube_binding_.lightmap_textures->size()) {
+                    const rhi::TextureHandle tex = (*cube_binding_.lightmap_textures)[sub.atlas_id];
+                    if (tex != kInvalidHandle) {
+                        device.bind_texture(1, tex);
+                        has_lm = true;
+                    }
+                }
+                if (!has_lm) device.bind_texture(1, kInvalidHandle);
+                device.set_uniform_i32(cube_gbuffer_pipeline_, "uHasLightmap", has_lm ? 1 : 0);
+                device.set_uniform_i32(cube_gbuffer_pipeline_, "uLightmap", 1);
+                device.draw_indexed(rhi::PrimitiveType::Triangles, sub.index_count,
+                                    rhi::IndexType::U32, sub.index_offset * sizeof(u32));
+                ++draws;
+            }
+            device.destroy_buffer(ibo);
+            device.destroy_buffer(vbo);
+        }
     }
     device.bind_texture(0, kInvalidHandle);
     device.bind_texture(1, kInvalidHandle);
@@ -710,19 +1068,20 @@ bool DeferredRenderer::render_composite(rhi::Device &device, u32 win_w, u32 win_
 bool DeferredRenderer::render(rhi::Device &device, const scene::Scene &scene,
                               const world::Frustum &frustum, const vec3 &eye, const mat4 &view,
                               const mat4 &proj, u32 win_w, u32 win_h, const DeferredConfig &cfg,
-                              DeferredStats *stats)
+                              DeferredStats *stats,
+                              const std::vector<scene::InstanceBatch> *instances)
 {
     if (!initialized_) return false;
     DeferredStats local;
     DeferredStats *s = stats ? stats : &local;
     *s = DeferredStats{};
     if (cfg.shadows) {
-        render_shadow(device, scene, cfg, s);
+        render_shadow(device, scene, cfg, s, instances);
         // 阴影 pass 会覆盖 light_view_proj_，这里已由 render_shadow 计算
     } else {
         compute_light_matrix(scene, cfg);
     }
-    render_gbuffer(device, scene, frustum, eye, view, proj, cfg, s);
+    render_gbuffer(device, scene, frustum, eye, view, proj, cfg, s, instances);
     render_lighting(device, scene, cfg, s);
     render_composite(device, win_w, win_h, cfg);
     return true;

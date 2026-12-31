@@ -9,7 +9,9 @@
 #include "scene/scene.h"
 #include "script/scene_config.h"
 #include "world/cube_world.h"
+#include "world/lightmap.h"
 #include "world/pvs.h"
+#include "world/visibility.h"
 
 #include <memory>
 #include <string>
@@ -171,7 +173,13 @@ struct MeshMaterialPipelines {
     rhi::PipelineHandle textured = kInvalidHandle;
     rhi::PipelineHandle solid = kInvalidHandle;
     rhi::PipelineHandle glow = kInvalidHandle;
-    rhi::PipelineHandle cube_lit = kInvalidHandle;  // 带 lightmap 采样的 cube 世界管线
+    rhi::PipelineHandle cube_lit = kInvalidHandle;     // 旧版 cube 世界管线（UV 假采样）
+    rhi::PipelineHandle cube_lit_lm = kInvalidHandle;  // 图集 lightmap（texcoord1）管线
+    // instanced 变体：模型矩阵来自实例流（mat4，location 3..6，instance_divisor=1）
+    rhi::PipelineHandle textured_instanced = kInvalidHandle;
+    rhi::PipelineHandle solid_instanced = kInvalidHandle;
+    rhi::PipelineHandle glow_instanced = kInvalidHandle;
+    rhi::PipelineHandle cube_lit_instanced = kInvalidHandle;
 };
 bool create_mesh_pipelines(rhi::Device &device, MeshMaterialPipelines &out);
 void destroy_mesh_pipelines(rhi::Device &device, MeshMaterialPipelines &pipes);
@@ -179,6 +187,17 @@ void destroy_mesh_pipelines(rhi::Device &device, MeshMaterialPipelines &pipes);
 bool render_scene_items(rhi::Device &device, const scene::Scene &scene,
                         const std::vector<scene::RenderItem> &items,
                         const mat4 &view_proj, const MeshMaterialPipelines &pipes);
+
+struct InstanceBatchStats {
+    u32 batches = 0;
+    u32 instances = 0;
+    u32 draw_calls = 0;
+};
+// 消费 Scene::build_instance_batches 结果：每批一次 draw_indexed_instanced
+bool render_instance_batches(rhi::Device &device, const scene::Scene &scene,
+                             const std::vector<scene::InstanceBatch> &batches,
+                             const mat4 &view_proj, const MeshMaterialPipelines &pipes,
+                             InstanceBatchStats *stats = nullptr);
 
 // M8：cube 世界渲染统计
 struct CubeRenderStats {
@@ -196,5 +215,21 @@ bool render_cube_world(rhi::Device &device, const world::CubeWorld &world,
                        const world::Pvs *pvs = nullptr,
                        rhi::OcclusionQueryHandle query = kInvalidHandle,
                        CubeRenderStats *stats = nullptr);
+
+// 完整图集 lightmap + 方向图 + 视线格 PVS / 渐进遮挡调度路径
+struct CubeRenderDesc {
+    const world::LightmapSet *lightmaps = nullptr;
+    const std::vector<rhi::TextureHandle> *lightmap_textures = nullptr;
+    const std::vector<rhi::TextureHandle> *direction_textures = nullptr;
+    const world::Pvs *pvs = nullptr;
+    world::VisibilityScheduler *visibility = nullptr;
+    u32 visibility_id_base = 0;
+    vec3 eye{0, 0, 0};
+    bool cull_by_pvs = true;
+    rhi::OcclusionQueryHandle query = kInvalidHandle;
+};
+bool render_cube_world(rhi::Device &device, const world::CubeWorld &world,
+                       const mat4 &view_proj, const MeshMaterialPipelines &pipes,
+                       const CubeRenderDesc &desc, CubeRenderStats *stats = nullptr);
 
 }  // namespace octa::render

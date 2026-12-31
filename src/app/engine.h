@@ -14,6 +14,11 @@
 #include "scene/scene.h"
 #include "scene/scene_manager.h"
 #include "script/scene_config.h"
+#include "world/cube_world.h"
+#include "world/lightmap.h"
+#include "world/ogz_loader.h"
+#include "world/pvs.h"
+#include "world/visibility.h"
 
 #include <memory>
 #include <string>
@@ -32,6 +37,8 @@ struct EngineDesc {
     std::string scene_path;    // 可选：启动时 load_scene(.octascene)
     std::string script_path;   // 可选：覆盖 qot 模块路径
     std::string log_path;      // 可选：日志文件
+    std::string world_path;    // 可选：.ogz 地图（只读）
+    bool cube_demo = false;    // true：构建内置 cube 世界演示
     bool no_script = false;    // true：完全不加载 qot 与桥 DLL
     bool headless = false;     // true：不创建窗口/GL 上下文（纯 CPU 配置与场景）
 };
@@ -54,6 +61,22 @@ public:
     bool load_scene(const std::string &path);
     bool save_scene(const std::string &path) const;
     bool exec_command(const char *line, std::string &out);
+
+    // cube 世界 + PVS + 光照图集资产（C++ 主 API）
+    bool set_cube_world(const world::CubeWorld &world,
+                        const std::vector<world::BakeLight> &lights = {});
+    bool load_world_file(const std::string &path);
+    bool bake_world_lightmaps(const world::BakeParams &params = {});
+    bool rebuild_world_lighting(const std::vector<Aabb> &dirty_boxes);
+    void set_dynamic_occluders(std::vector<Aabb> boxes);
+    bool has_cube_world() const { return cube_active_ && cube_world_ && cube_world_->valid(); }
+    world::CubeWorld &cube_world() { return *cube_world_; }
+    world::Pvs &cube_pvs() { return *cube_pvs_; }
+    world::VisibilityScheduler &visibility() { return *visibility_; }
+    const world::LightmapSet &cube_lightmaps() const { return cube_lightmaps_; }
+    const render::CubeRenderStats &last_cube_stats() const { return last_cube_stats_; }
+    const world::VisibilityStats &last_visibility_stats() const;
+    const world::BakeStats &last_bake_stats() const { return cube_lightmaps_.stats; }
 
     // 从 ConfigRegistry 读取当前配置快照（与 qot 次选共用单一事实源）
     script::SceneConfig read_scene_config() const;
@@ -123,6 +146,18 @@ private:
     std::string default_cfg_path_;
     std::string default_scene_path_;
     std::string pending_scene_path_;
+    std::string pending_world_path_;
+    bool pending_cube_demo_ = false;
+    std::unique_ptr<world::CubeWorld> cube_world_;
+    std::unique_ptr<world::Pvs> cube_pvs_;
+    std::unique_ptr<world::LightmapBaker> cube_baker_;
+    std::unique_ptr<world::VisibilityScheduler> visibility_;
+    world::LightmapSet cube_lightmaps_;
+    std::vector<rhi::TextureHandle> cube_lm_textures_;
+    std::vector<rhi::TextureHandle> cube_dir_textures_;
+    std::vector<world::BakeLight> cube_lights_;
+    render::CubeRenderStats last_cube_stats_;
+    bool cube_active_ = false;
     bool graphics_ready_ = false;
     bool initialized_ = false;
 };

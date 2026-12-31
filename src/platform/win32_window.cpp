@@ -56,62 +56,67 @@ void enable_dpi_awareness_once()
 
 }  // namespace
 
-struct Window::Impl {
+class Win32WindowBackend final : public WindowBackend {
+public:
     HWND hwnd = nullptr;
     HDC hdc = nullptr;
     HGLRC hglrc = nullptr;
     PFNWGLSWAPINTERVALEXTPROC swap_interval = nullptr;
-    u32 width = 0;
-    u32 height = 0;
+    u32 width_ = 0;
+    u32 height_ = 0;
     bool vsync = true;
-    bool should_close = false;
-    InputState input;
+    bool should_close_ = false;
+    InputState input_;
 
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     {
         if (msg == WM_NCCREATE) {
             auto *cs = reinterpret_cast<CREATESTRUCTW *>(lparam);
-            auto *impl = static_cast<Impl *>(cs->lpCreateParams);
+            auto *impl = static_cast<Win32WindowBackend *>(cs->lpCreateParams);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(impl));
             if (impl) {
                 impl->hwnd = hwnd;
-                impl->should_close = false;
-                impl->input.reset();
+                impl->should_close_ = false;
+                impl->input_.reset();
             }
             return TRUE;
         }
 
-        auto *impl = reinterpret_cast<Impl *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        auto *impl = reinterpret_cast<Win32WindowBackend *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         switch (msg) {
         case WM_CLOSE:
-            if (impl) impl->should_close = true;
+            if (impl) impl->should_close_ = true;
             return 0;
         case WM_DESTROY:
-            if (impl) impl->should_close = true;
+            if (impl) impl->should_close_ = true;
             return 0;
         case WM_SIZE:
-            if (impl) {
-                impl->width = static_cast<u32>(LOWORD(lparam));
-                impl->height = static_cast<u32>(HIWORD(lparam));
+            if (impl && wparam != SIZE_MINIMIZED) {
+                u32 w = static_cast<u32>(LOWORD(lparam));
+                u32 h = static_cast<u32>(HIWORD(lparam));
+                if (w > 0 && h > 0) {
+                    impl->width_ = w;
+                    impl->height_ = h;
+                }
             }
             return 0;
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
-            if (impl) impl->input.on_key_down(static_cast<int>(wparam & 0xFF));
+            if (impl) impl->input_.on_key_down(static_cast<int>(wparam & 0xFF));
             return 0;
         case WM_KEYUP:
         case WM_SYSKEYUP:
-            if (impl) impl->input.on_key_up(static_cast<int>(wparam & 0xFF));
+            if (impl) impl->input_.on_key_up(static_cast<int>(wparam & 0xFF));
             return 0;
         case WM_KILLFOCUS:
-            if (impl) impl->input.reset();
+            if (impl) impl->input_.reset();
             return 0;
         case WM_LBUTTONDOWN:
         case WM_RBUTTONDOWN:
         case WM_MBUTTONDOWN: {
             if (impl) {
                 const int button = (msg == WM_LBUTTONDOWN) ? 0 : ((msg == WM_RBUTTONDOWN) ? 1 : 2);
-                impl->input.on_mouse_button_down(button);
+                impl->input_.on_mouse_button_down(button);
                 SetFocus(hwnd);
                 SetCapture(hwnd);
             }
@@ -122,7 +127,7 @@ struct Window::Impl {
         case WM_MBUTTONUP: {
             if (impl) {
                 const int button = (msg == WM_LBUTTONUP) ? 0 : ((msg == WM_RBUTTONUP) ? 1 : 2);
-                impl->input.on_mouse_button_up(button);
+                impl->input_.on_mouse_button_up(button);
                 ReleaseCapture();
             }
             return 0;
@@ -131,19 +136,33 @@ struct Window::Impl {
             if (impl) {
                 const f32 x = static_cast<f32>(static_cast<short>(LOWORD(lparam)));
                 const f32 y = static_cast<f32>(static_cast<short>(HIWORD(lparam)));
-                impl->input.on_mouse_move(x, y);
+                impl->input_.on_mouse_move(x, y);
             }
             return 0;
         case WM_MOUSEWHEEL:
             if (impl) {
                 const f32 delta = static_cast<f32>(static_cast<short>(HIWORD(wparam))) / 120.0f;
-                impl->input.on_mouse_wheel(delta);
+                impl->input_.on_mouse_wheel(delta);
             }
             return 0;
         default:
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
     }
+
+    bool create(const WindowDesc &desc) override;
+    void destroy() override;
+    bool pump_events() override;
+    void swap_buffers() override;
+    bool make_context_current() override;
+    bool set_vsync(bool enabled) override;
+    u32 width() const override;
+    u32 height() const override;
+    bool should_close() const override;
+    void request_close() override;
+    void set_title(const char *title) override;
+    const InputState &input() const override;
+    void *native_handle() const override;
 };
 
 namespace {
@@ -157,7 +176,7 @@ bool register_class_with_proc()
 
     WNDCLASSW wc{};
     wc.style = CS_OWNDC | CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = &Window::Impl::wnd_proc;
+    wc.lpfnWndProc = &Win32WindowBackend::wnd_proc;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
     wc.lpszClassName = kWindowClassName;
@@ -177,7 +196,7 @@ bool register_class_with_proc()
     return ok;
 }
 
-bool create_wgl_context(Window::Impl &impl, bool vsync)
+bool create_wgl_context(Win32WindowBackend &impl, bool vsync)
 {
     PIXELFORMATDESCRIPTOR pfd{};
     pfd.nSize = sizeof(pfd);
@@ -252,21 +271,11 @@ bool create_wgl_context(Window::Impl &impl, bool vsync)
 
 }  // namespace
 
-Window::Window() : impl_(new Impl()) {}
-
-Window::~Window()
+bool Win32WindowBackend::create(const WindowDesc &desc)
 {
     destroy();
-    delete impl_;
-    impl_ = nullptr;
-}
-
-bool Window::create(const WindowDesc &desc)
-{
-    if (!impl_) return false;
-    destroy();
-    impl_->width = desc.width > 0 ? desc.width : 1;
-    impl_->height = desc.height > 0 ? desc.height : 1;
+    width_ = desc.width > 0 ? desc.width : 1;
+    height_ = desc.height > 0 ? desc.height : 1;
 
     enable_dpi_awareness_once();
     if (!register_class_with_proc()) {
@@ -277,7 +286,7 @@ bool Window::create(const WindowDesc &desc)
     DWORD style = desc.resizable
         ? (WS_OVERLAPPEDWINDOW)
         : (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU);
-    RECT rect{0, 0, static_cast<LONG>(impl_->width), static_cast<LONG>(impl_->height)};
+    RECT rect{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
     AdjustWindowRectEx(&rect, style, FALSE, 0);
     int win_w = rect.right - rect.left;
     int win_h = rect.bottom - rect.top;
@@ -286,26 +295,26 @@ bool Window::create(const WindowDesc &desc)
     HWND hwnd = CreateWindowExW(
         0, kWindowClassName, title.c_str(), style,
         CW_USEDEFAULT, CW_USEDEFAULT, win_w, win_h,
-        nullptr, nullptr, GetModuleHandleW(nullptr), impl_);
+        nullptr, nullptr, GetModuleHandleW(nullptr), this);
     if (!hwnd) {
         log_last_error("CreateWindowExW");
         return false;
     }
-    impl_->hwnd = hwnd;
+    this->hwnd = hwnd;
 
     RECT client{};
     GetClientRect(hwnd, &client);
-    impl_->width = static_cast<u32>(client.right - client.left);
-    impl_->height = static_cast<u32>(client.bottom - client.top);
+    width_ = static_cast<u32>(client.right - client.left);
+    height_ = static_cast<u32>(client.bottom - client.top);
 
-    impl_->hdc = GetDC(hwnd);
-    if (!impl_->hdc) {
+    hdc = GetDC(hwnd);
+    if (!hdc) {
         log_last_error("GetDC");
         destroy();
         return false;
     }
 
-    if (!create_wgl_context(*impl_, desc.vsync)) {
+    if (!create_wgl_context(*this, desc.vsync)) {
         log(LogLevel::Error, "failed to create OpenGL 3.3 Core context");
         destroy();
         return false;
@@ -314,102 +323,172 @@ bool Window::create(const WindowDesc &desc)
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
     log(LogLevel::Info, "window created: %ux%u, OpenGL 3.3 Core context ready",
-        impl_->width, impl_->height);
+        width_, height_);
     return true;
 }
 
-void Window::destroy()
+void Win32WindowBackend::destroy()
 {
-    if (!impl_) return;
-    if (impl_->hglrc) {
+    if (hglrc) {
         wglMakeCurrent(nullptr, nullptr);
-        wglDeleteContext(impl_->hglrc);
-        impl_->hglrc = nullptr;
+        wglDeleteContext(hglrc);
+        hglrc = nullptr;
     }
-    if (impl_->hdc && impl_->hwnd) {
-        ReleaseDC(impl_->hwnd, impl_->hdc);
+    if (hdc && hwnd) {
+        ReleaseDC(hwnd, hdc);
     }
-    impl_->hdc = nullptr;
-    if (impl_->hwnd) {
-        DestroyWindow(impl_->hwnd);
-        impl_->hwnd = nullptr;
+    hdc = nullptr;
+    if (hwnd) {
+        DestroyWindow(hwnd);
+        hwnd = nullptr;
     }
-    impl_->swap_interval = nullptr;
-    impl_->width = 0;
-    impl_->height = 0;
-    impl_->should_close = false;
-    impl_->input.reset();
+    swap_interval = nullptr;
+    width_ = 0;
+    height_ = 0;
+    should_close_ = false;
+    input_.reset();
 }
 
-bool Window::pump_events()
+bool Win32WindowBackend::pump_events()
 {
-    if (!impl_) return false;
-    impl_->input.begin_frame();
+    input_.begin_frame();
     MSG msg{};
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) {
-            impl_->should_close = true;
+            should_close_ = true;
             break;
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    return !impl_->should_close;
+    return !should_close_;
 }
 
-void Window::swap_buffers()
+void Win32WindowBackend::swap_buffers()
 {
-    if (impl_ && impl_->hdc) {
-        SwapBuffers(impl_->hdc);
-    }
+    if (hdc) SwapBuffers(hdc);
 }
 
-bool Window::make_context_current()
+bool Win32WindowBackend::make_context_current()
 {
-    if (!impl_ || !impl_->hdc || !impl_->hglrc) return false;
-    if (!wglMakeCurrent(impl_->hdc, impl_->hglrc)) {
+    if (!hdc || !hglrc) return false;
+    if (!wglMakeCurrent(hdc, hglrc)) {
         log_last_error("wglMakeCurrent");
         return false;
     }
     return true;
 }
 
-bool Window::set_vsync(bool enabled)
+bool Win32WindowBackend::set_vsync(bool enabled)
+{
+    vsync = enabled;
+    if (!swap_interval) return false;
+    return swap_interval(enabled ? 1 : 0) != FALSE;
+}
+
+u32 Win32WindowBackend::width() const { return width_; }
+u32 Win32WindowBackend::height() const { return height_; }
+bool Win32WindowBackend::should_close() const { return should_close_; }
+void Win32WindowBackend::request_close() { should_close_ = true; }
+
+void Win32WindowBackend::set_title(const char *title)
+{
+    if (!hwnd) return;
+    const std::wstring wide = utf8_to_wide(title ? title : "");
+    SetWindowTextW(hwnd, wide.c_str());
+}
+
+const InputState &Win32WindowBackend::input() const { return input_; }
+void *Win32WindowBackend::native_handle() const { return static_cast<void *>(hwnd); }
+
+WindowBackend *create_default_window_backend()
+{
+    return new Win32WindowBackend();
+}
+
+struct Window::Impl {
+    WindowBackend *external = nullptr;
+    std::unique_ptr<WindowBackend> owned;
+
+    Impl() : owned(create_default_window_backend()) {}
+    WindowBackend *active() { return external ? external : owned.get(); }
+    const WindowBackend *active() const { return external ? external : owned.get(); }
+};
+
+Window::Window() : impl_(new Impl()) {}
+
+Window::~Window()
+{
+    destroy();
+    delete impl_;
+    impl_ = nullptr;
+}
+
+bool Window::set_backend(WindowBackend *backend)
 {
     if (!impl_) return false;
-    impl_->vsync = enabled;
-    if (!impl_->swap_interval) return false;
-    return impl_->swap_interval(enabled ? 1 : 0) != FALSE;
+    impl_->active()->destroy();
+    impl_->external = backend;
+    if (backend) impl_->owned.reset();
+    else impl_->owned.reset(create_default_window_backend());
+    return true;
 }
 
-u32 Window::width() const { return impl_ ? impl_->width : 0; }
-u32 Window::height() const { return impl_ ? impl_->height : 0; }
-bool Window::should_close() const { return impl_ ? impl_->should_close : true; }
-
-void Window::request_close()
+bool Window::create(const WindowDesc &desc)
 {
-    if (impl_) impl_->should_close = true;
+    if (!impl_) return false;
+    WindowBackend *b = desc.backend ? desc.backend : impl_->active();
+    if (desc.backend) {
+        impl_->active()->destroy();
+        impl_->external = desc.backend;
+        impl_->owned.reset();
+        b = desc.backend;
+    }
+    if (!b) return false;
+    b->destroy();
+    return b->create(desc);
 }
 
-void Window::set_title(const char *title)
+void Window::destroy()
 {
-    if (!impl_ || !impl_->hwnd) return;
-    const std::wstring wide = utf8_to_wide(title ? title : "");
-    SetWindowTextW(impl_->hwnd, wide.c_str());
+    if (impl_ && impl_->active()) impl_->active()->destroy();
 }
+
+bool Window::pump_events()
+{
+    return impl_ && impl_->active() ? impl_->active()->pump_events() : false;
+}
+
+void Window::swap_buffers()
+{
+    if (impl_ && impl_->active()) impl_->active()->swap_buffers();
+}
+
+bool Window::make_context_current()
+{
+    return impl_ && impl_->active() ? impl_->active()->make_context_current() : false;
+}
+
+bool Window::set_vsync(bool enabled)
+{
+    return impl_ && impl_->active() ? impl_->active()->set_vsync(enabled) : false;
+}
+
+u32 Window::width() const { return impl_ && impl_->active() ? impl_->active()->width() : 0; }
+u32 Window::height() const { return impl_ && impl_->active() ? impl_->active()->height() : 0; }
+bool Window::should_close() const { return !impl_ || !impl_->active() || impl_->active()->should_close(); }
+void Window::request_close() { if (impl_ && impl_->active()) impl_->active()->request_close(); }
+void Window::set_title(const char *title) { if (impl_ && impl_->active()) impl_->active()->set_title(title); }
 
 const InputState &Window::input() const
 {
-    if (!impl_) {
-        static const InputState kEmpty;
-        return kEmpty;
-    }
-    return impl_->input;
+    static const InputState kEmpty;
+    return impl_ && impl_->active() ? impl_->active()->input() : kEmpty;
 }
 
 void *Window::native_handle() const
 {
-    return impl_ ? static_cast<void *>(impl_->hwnd) : nullptr;
+    return impl_ && impl_->active() ? impl_->active()->native_handle() : nullptr;
 }
 
 }  // namespace octa::platform

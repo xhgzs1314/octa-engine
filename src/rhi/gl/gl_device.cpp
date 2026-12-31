@@ -5,9 +5,41 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#ifndef GL_COMPRESSED_RGB_S3TC_DXT1_EXT
+#define GL_COMPRESSED_RGB_S3TC_DXT1_EXT 0x83F0
+#endif
+#ifndef GL_COMPRESSED_RGBA_S3TC_DXT5_EXT
+#define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT 0x83F3
+#endif
+#ifndef GL_COMPRESSED_RGBA_BPTC_UNORM
+#define GL_COMPRESSED_RGBA_BPTC_UNORM 0x8E8C
+#endif
+#ifndef GL_COMPRESSED_RGBA_ASTC_4x4_KHR
+#define GL_COMPRESSED_RGBA_ASTC_4x4_KHR 0x93B0
+#endif
+#ifndef GL_PROGRAM_POINT_SIZE
+#define GL_PROGRAM_POINT_SIZE 0x8642
+#endif
+#ifndef GL_RASTERIZER_DISCARD
+#define GL_RASTERIZER_DISCARD 0x8C89
+#endif
+#ifndef GL_TRANSFORM_FEEDBACK_BUFFER
+#define GL_TRANSFORM_FEEDBACK_BUFFER 0x8C8E
+#endif
+#ifndef GL_INTERLEAVED_ATTRIBS
+#define GL_INTERLEAVED_ATTRIBS 0x8C8C
+#endif
+#ifndef GL_SEPARATE_ATTRIBS
+#define GL_SEPARATE_ATTRIBS 0x8C8D
+#endif
+#ifndef GL_ALIASED_POINT_SIZE_RANGE
+#define GL_ALIASED_POINT_SIZE_RANGE 0x846D
+#endif
 
 namespace octa::rhi {
 
@@ -255,6 +287,15 @@ public:
             return s ? reinterpret_cast<const char *>(s) : "(null)";
         };
 
+        const char *exts = gl_string(GL_EXTENSIONS);
+        s3tc_supported_ = exts && std::strstr(exts, "GL_EXT_texture_compression_s3tc") != nullptr;
+        bptc_supported_ = exts &&
+            (std::strstr(exts, "GL_ARB_texture_compression_bptc") != nullptr ||
+             std::strstr(exts, "GL_EXT_texture_compression_bptc") != nullptr);
+        astc_ldr_supported_ = exts &&
+            (std::strstr(exts, "GL_KHR_texture_compression_astc_ldr") != nullptr ||
+             std::strstr(exts, "GL_OES_texture_compression_astc") != nullptr);
+
         GLint major = 0;
         GLint minor = 0;
         api.GetIntegerv(GL_MAJOR_VERSION, &major);
@@ -291,6 +332,19 @@ public:
         max_color_attachments_ = std::min<u32>(4u, std::min(ca, db));
         bound_samplers_.assign(max_texture_units_, kInvalidHandle);
 
+        GLfloat point_range[2] = {1.0f, 1.0f};
+        api.GetFloatv(GL_POINT_SIZE_RANGE, point_range);
+        const GLenum point_err = api.GetError();
+        if (point_err != GL_NO_ERROR || !(point_range[1] >= 1.0f)) {
+            while (api.GetError() != GL_NO_ERROR) {
+            }
+            GLfloat alt_range[2] = {1.0f, 1.0f};
+            api.GetFloatv(GL_ALIASED_POINT_SIZE_RANGE, alt_range);
+            if (api.GetError() == GL_NO_ERROR && alt_range[1] >= 1.0f) {
+                point_range[1] = alt_range[1];
+            }
+        }
+        max_point_size_ = point_range[1] >= 1.0f ? point_range[1] : 1.0f;
         while (api.GetError() != GL_NO_ERROR) {
         }
         // Core Profile 下必须绑定 VAO 才能安全操作 ELEMENT_ARRAY_BUFFER；
@@ -310,17 +364,19 @@ public:
         api.DepthMask(GL_TRUE);
         api.Disable(GL_BLEND);
         api.Disable(GL_CULL_FACE);
+        api.Disable(GL_RASTERIZER_DISCARD);
+        api.Disable(GL_PROGRAM_POINT_SIZE);
 
         initialized_ = true;
         log(LogLevel::Info, "GL device initialized: %s | %s | GL %s | GLSL %s",
             gl_string(GL_VENDOR), gl_string(GL_RENDERER), gl_string(GL_VERSION),
             gl_string(GL_SHADING_LANGUAGE_VERSION));
         log(LogLevel::Debug,
-            "GL limits: max_texture_size=%u max_texture_units=%u max_ubo_bindings=%u max_vertex_attribs=%u max_samples=%u max_color_attachments=%u",
+            "GL limits: max_texture_size=%u max_texture_units=%u max_ubo_bindings=%u max_vertex_attribs=%u max_samples=%u max_color_attachments=%u max_point_size=%.1f",
             static_cast<unsigned>(max_texture_size_), static_cast<unsigned>(max_texture_units_),
             static_cast<unsigned>(max_uniform_buffer_bindings_),
             static_cast<unsigned>(max_vertex_attribs_), static_cast<unsigned>(max_samples_),
-            static_cast<unsigned>(max_color_attachments_));
+            static_cast<unsigned>(max_color_attachments_), static_cast<double>(max_point_size_));
         return true;
     }
 
@@ -328,6 +384,14 @@ public:
     {
         if (!initialized_) return;
         gl::GLFunctions &api = gl::gl();
+        if (tf_active_) {
+            api.EndTransformFeedback();
+            api.BindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+            tf_active_ = false;
+            tf_capture_ = kInvalidHandle;
+        }
+        api.Disable(GL_RASTERIZER_DISCARD);
+        api.Disable(GL_PROGRAM_POINT_SIZE);
         api.UseProgram(0);
         api.BindVertexArray(0);
         api.BindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -492,6 +556,46 @@ public:
         return check_gl_error("update_buffer");
     }
 
+    bool read_buffer(BufferHandle h, void *out, u32 size_bytes, u32 offset_bytes) override
+    {
+        if (!initialized_) {
+            log(LogLevel::Error, "read_buffer: device not initialized");
+            return false;
+        }
+        if (!slot_alive(buffers_, h)) {
+            log(LogLevel::Error, "read_buffer: invalid handle %u", static_cast<unsigned>(h));
+            return false;
+        }
+        if (!out) {
+            log(LogLevel::Error, "read_buffer: null output");
+            return false;
+        }
+        if (size_bytes == 0) {
+            log(LogLevel::Error, "read_buffer: size_bytes must be > 0");
+            return false;
+        }
+        BufferSlot &slot = buffers_[h - 1];
+        if (static_cast<u64>(offset_bytes) + static_cast<u64>(size_bytes) >
+            static_cast<u64>(slot.size_bytes)) {
+            log(LogLevel::Error, "read_buffer: range [%u, %u) exceeds buffer size %u",
+                static_cast<unsigned>(offset_bytes),
+                static_cast<unsigned>(offset_bytes + size_bytes),
+                static_cast<unsigned>(slot.size_bytes));
+            return false;
+        }
+        gl::GLFunctions &api = gl::gl();
+        const GLenum target = to_gl_buffer_target(slot.type);
+        const bool is_element = target == GL_ELEMENT_ARRAY_BUFFER;
+        const GLuint prev_vao = is_element ? current_vao() : 0;
+        if (is_element) api.BindVertexArray(scratch_vao_);
+        api.BindBuffer(target, slot.id);
+        api.GetBufferSubData(target, static_cast<GLintptr>(offset_bytes),
+                             static_cast<GLsizeiptr>(size_bytes), out);
+        api.BindBuffer(target, 0);
+        if (is_element) api.BindVertexArray(prev_vao);
+        return check_gl_error("read_buffer");
+    }
+
     void destroy_buffer(BufferHandle h) override
     {
         if (!slot_alive(buffers_, h)) {
@@ -652,6 +756,23 @@ public:
             }
         }
 
+        const bool has_tf = desc.transform_feedback_varying_count > 0;
+        if (has_tf) {
+            if (!desc.transform_feedback_varyings) {
+                log(LogLevel::Error, "create_pipeline: missing transform feedback varying names");
+                return kInvalidHandle;
+            }
+            for (u32 i = 0; i < desc.transform_feedback_varying_count; ++i) {
+                if (!desc.transform_feedback_varyings[i] ||
+                    !desc.transform_feedback_varyings[i][0]) {
+                    log(LogLevel::Error,
+                        "create_pipeline: transform feedback varying %u name is empty",
+                        static_cast<unsigned>(i));
+                    return kInvalidHandle;
+                }
+            }
+        }
+
         gl::GLFunctions &api = gl::gl();
         GLuint program = api.CreateProgram();
         if (program == 0) {
@@ -660,6 +781,17 @@ public:
         }
         api.AttachShader(program, shaders_[desc.vertex_shader - 1].id);
         api.AttachShader(program, shaders_[desc.fragment_shader - 1].id);
+        if (has_tf) {
+            std::vector<const GLchar *> names;
+            names.reserve(desc.transform_feedback_varying_count);
+            for (u32 i = 0; i < desc.transform_feedback_varying_count; ++i) {
+                names.push_back(desc.transform_feedback_varyings[i]);
+            }
+            api.TransformFeedbackVaryings(
+                program, static_cast<GLsizei>(names.size()), names.data(),
+                desc.transform_feedback_interleaved ? GL_INTERLEAVED_ATTRIBS
+                                                    : GL_SEPARATE_ATTRIBS);
+        }
         api.LinkProgram(program);
         GLint linked = 0;
         api.GetProgramiv(program, GL_LINK_STATUS, &linked);
@@ -712,7 +844,12 @@ public:
         slot.depth_test = desc.depth_test;
         slot.depth_write = desc.depth_write;
         slot.cull_back = desc.cull_back;
-        slot.blend = desc.blend;
+        slot.blend = desc.blend || desc.blend_mode != BlendMode::None;
+        slot.blend_mode = desc.blend_mode != BlendMode::None
+            ? desc.blend_mode
+            : (desc.blend ? BlendMode::Alpha : BlendMode::None);
+        slot.point_size_from_shader = desc.point_size_from_shader;
+        slot.has_tf_varyings = has_tf;
         if (desc.attribute_count > 0) {
             slot.attributes.assign(desc.attributes, desc.attributes + desc.attribute_count);
         }
@@ -739,6 +876,7 @@ public:
             api.DepthMask(GL_TRUE);
             api.Disable(GL_BLEND);
             api.Disable(GL_CULL_FACE);
+            api.Disable(GL_PROGRAM_POINT_SIZE);
             current_pipeline_ = kInvalidHandle;
             bound_vertex_buffer_ = kInvalidHandle;
             bound_instance_buffer_ = kInvalidHandle;
@@ -766,6 +904,8 @@ public:
         GLenum format = 0;
         GLenum type = GL_UNSIGNED_BYTE;
         bool compressed = false;
+        bool cpu_decode_fallback = false;
+        std::vector<u8> decoded_pixels;
         u32 block_bytes = 0;
         switch (desc.format) {
         case TextureFormat::RGB8:
@@ -796,6 +936,58 @@ public:
             compressed = true;
             block_bytes = 16;
             break;
+        case TextureFormat::BC1_RGB:
+            if (!s3tc_supported_) {
+                log(LogLevel::Error, "create_texture: GL_EXT_texture_compression_s3tc unavailable");
+                return kInvalidHandle;
+            }
+            internal_format = GL_COMPRESSED_RGB_S3TC_DXT1_EXT;
+            compressed = true;
+            block_bytes = 8;
+            break;
+        case TextureFormat::BC3_RGBA:
+            if (!s3tc_supported_) {
+                log(LogLevel::Error, "create_texture: GL_EXT_texture_compression_s3tc unavailable");
+                return kInvalidHandle;
+            }
+            internal_format = GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+            compressed = true;
+            block_bytes = 16;
+            break;
+        case TextureFormat::BC7_RGBA:
+            if (!bptc_supported_) {
+                if (!desc.cpu_decode) {
+                    log(LogLevel::Error,
+                        "create_texture: GL_ARB_texture_compression_bptc unavailable");
+                    return kInvalidHandle;
+                }
+                cpu_decode_fallback = true;
+                internal_format = GL_RGBA8;
+                format = GL_RGBA;
+                block_bytes = 16;
+                break;
+            }
+            internal_format = GL_COMPRESSED_RGBA_BPTC_UNORM;
+            compressed = true;
+            block_bytes = 16;
+            break;
+        case TextureFormat::ASTC_4x4_RGBA:
+            if (!astc_ldr_supported_) {
+                if (!desc.cpu_decode) {
+                    log(LogLevel::Error,
+                        "create_texture: GL_KHR_texture_compression_astc_ldr unavailable");
+                    return kInvalidHandle;
+                }
+                cpu_decode_fallback = true;
+                internal_format = GL_RGBA8;
+                format = GL_RGBA;
+                block_bytes = 16;
+                break;
+            }
+            internal_format = GL_COMPRESSED_RGBA_ASTC_4x4_KHR;
+            compressed = true;
+            block_bytes = 16;
+            break;
         case TextureFormat::Depth24:
             internal_format = GL_DEPTH_COMPONENT24;
             format = GL_DEPTH_COMPONENT;
@@ -805,7 +997,7 @@ public:
             log(LogLevel::Error, "create_texture: unsupported texture format");
             return kInvalidHandle;
         }
-        if (compressed) {
+        if (compressed || cpu_decode_fallback) {
             if (!desc.data) {
                 log(LogLevel::Error, "create_texture: compressed format requires non-null data");
                 return kInvalidHandle;
@@ -814,6 +1006,19 @@ public:
                 log(LogLevel::Error,
                     "create_texture: compressed format requires width/height multiples of 4 (got %ux%u)",
                     static_cast<unsigned>(desc.width), static_cast<unsigned>(desc.height));
+                return kInvalidHandle;
+            }
+        }
+        if (cpu_decode_fallback) {
+            const u64 bytes = static_cast<u64>(desc.width) * desc.height * 4u;
+            if (bytes > 0x7FFFFFFFull) {
+                log(LogLevel::Error, "create_texture: CPU fallback image size overflow");
+                return kInvalidHandle;
+            }
+            decoded_pixels.resize(static_cast<std::size_t>(bytes));
+            if (!desc.cpu_decode(desc.width, desc.height, static_cast<const u8 *>(desc.data),
+                                 decoded_pixels.data(), desc.cpu_decode_user)) {
+                log(LogLevel::Error, "create_texture: CPU fallback decode callback failed");
                 return kInvalidHandle;
             }
         }
@@ -848,9 +1053,12 @@ public:
                                      static_cast<GLsizei>(desc.height), 0,
                                      static_cast<GLsizei>(image_size), desc.data);
         } else {
+            const void *upload_data = cpu_decode_fallback
+                ? static_cast<const void *>(decoded_pixels.data())
+                : desc.data;
             api.TexImage2D(GL_TEXTURE_2D, 0, internal_format,
                            static_cast<GLsizei>(desc.width), static_cast<GLsizei>(desc.height),
-                           0, format, type, desc.data);
+                           0, format, type, upload_data);
         }
         const GLint min_filter = desc.generate_mipmaps
             ? to_gl_mip_filter(desc.min_filter)
@@ -885,6 +1093,22 @@ public:
         gl::gl().DeleteTextures(1, &slot.id);
         slot = TextureSlot{};
         texture_free_.push_back(h - 1);
+    }
+
+    bool supports_texture_format(TextureFormat format) const override
+    {
+        if (!initialized_) return false;
+        switch (format) {
+            case TextureFormat::BC1_RGB:
+            case TextureFormat::BC3_RGBA:
+                return s3tc_supported_;
+            case TextureFormat::BC7_RGBA:
+                return bptc_supported_;
+            case TextureFormat::ASTC_4x4_RGBA:
+                return astc_ldr_supported_;
+            default:
+                return true;
+        }
     }
 
     SamplerHandle create_sampler(const SamplerDesc &desc) override
@@ -1357,6 +1581,7 @@ public:
             api.DepthMask(GL_TRUE);
             api.Disable(GL_BLEND);
             api.Disable(GL_CULL_FACE);
+            api.Disable(GL_PROGRAM_POINT_SIZE);
             check_gl_error("bind_pipeline(unbind)");
             return;
         }
@@ -1670,6 +1895,91 @@ public:
                                            index_offset_bytes)),
                                        static_cast<GLsizei>(instance_count));
         check_gl_error("draw_indexed_instanced");
+    }
+
+    bool begin_transform_feedback(BufferHandle capture,
+                                  TransformFeedbackPrimitive primitive) override
+    {
+        if (!initialized_) {
+            log(LogLevel::Error, "begin_transform_feedback: device not initialized");
+            return false;
+        }
+        if (tf_active_) {
+            log(LogLevel::Error, "begin_transform_feedback: already active");
+            return false;
+        }
+        if (current_pipeline_ == kInvalidHandle) {
+            log(LogLevel::Error, "begin_transform_feedback: no pipeline bound");
+            return false;
+        }
+        const PipelineSlot &p = pipelines_[current_pipeline_ - 1];
+        if (!p.has_tf_varyings) {
+            log(LogLevel::Error,
+                "begin_transform_feedback: pipeline has no transform feedback varyings");
+            return false;
+        }
+        if (!slot_alive(buffers_, capture)) {
+            log(LogLevel::Error, "begin_transform_feedback: invalid capture buffer %u",
+                static_cast<unsigned>(capture));
+            return false;
+        }
+        const BufferSlot &buf = buffers_[capture - 1];
+        if (buf.type != BufferType::Vertex) {
+            log(LogLevel::Error,
+                "begin_transform_feedback: capture buffer must be a vertex/stream buffer");
+            return false;
+        }
+        GLenum mode = GL_POINTS;
+        switch (primitive) {
+        case TransformFeedbackPrimitive::Lines:
+            mode = GL_LINES;
+            break;
+        case TransformFeedbackPrimitive::Triangles:
+            mode = GL_TRIANGLES;
+            break;
+        case TransformFeedbackPrimitive::Points:
+        default:
+            mode = GL_POINTS;
+            break;
+        }
+        gl::GLFunctions &api = gl::gl();
+        api.BindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buf.id);
+        api.BeginTransformFeedback(mode);
+        if (!check_gl_error("begin_transform_feedback")) {
+            api.BindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+            return false;
+        }
+        tf_active_ = true;
+        tf_capture_ = capture;
+        return true;
+    }
+
+    void end_transform_feedback() override
+    {
+        if (!initialized_ || !tf_active_) return;
+        gl::GLFunctions &api = gl::gl();
+        api.EndTransformFeedback();
+        api.BindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+        tf_active_ = false;
+        tf_capture_ = kInvalidHandle;
+        check_gl_error("end_transform_feedback");
+    }
+
+    void set_rasterizer_discard(bool enabled) override
+    {
+        if (!initialized_) return;
+        if (enabled) {
+            gl::gl().Enable(GL_RASTERIZER_DISCARD);
+        } else {
+            gl::gl().Disable(GL_RASTERIZER_DISCARD);
+        }
+        check_gl_error("set_rasterizer_discard");
+    }
+
+    f32 max_point_size() const override
+    {
+        if (!initialized_) return 0.0f;
+        return max_point_size_;
     }
 
     bool read_pixels(u32 x, u32 y, u32 width, u32 height, u8 *rgba_out, u32 out_size) override
@@ -2036,6 +2346,9 @@ private:
         bool depth_write = true;
         bool cull_back = false;
         bool blend = false;
+        BlendMode blend_mode = BlendMode::None;
+        bool point_size_from_shader = false;
+        bool has_tf_varyings = false;
         bool alive = false;
     };
 
@@ -2099,11 +2412,34 @@ private:
         } else {
             api.Disable(GL_CULL_FACE);
         }
-        if (p.blend) {
+        switch (p.blend_mode) {
+        case BlendMode::None:
+            api.Disable(GL_BLEND);
+            break;
+        case BlendMode::Alpha:
             api.Enable(GL_BLEND);
             api.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        } else {
+            break;
+        case BlendMode::Additive:
+            api.Enable(GL_BLEND);
+            api.BlendFunc(GL_SRC_ALPHA, GL_ONE);
+            break;
+        case BlendMode::Premultiplied:
+            api.Enable(GL_BLEND);
+            api.BlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            break;
+        case BlendMode::Multiply:
+            api.Enable(GL_BLEND);
+            api.BlendFunc(GL_DST_COLOR, GL_ZERO);
+            break;
+        default:
             api.Disable(GL_BLEND);
+            break;
+        }
+        if (p.point_size_from_shader) {
+            api.Enable(GL_PROGRAM_POINT_SIZE);
+        } else {
+            api.Disable(GL_PROGRAM_POINT_SIZE);
         }
     }
 
@@ -2137,6 +2473,9 @@ private:
     }
 
     bool initialized_ = false;
+    bool tf_active_ = false;
+    BufferHandle tf_capture_ = kInvalidHandle;
+    f32 max_point_size_ = 1.0f;
     GLuint scratch_vao_ = 0;
     std::vector<BufferSlot> buffers_;
     std::vector<u32> buffer_free_;
@@ -2165,6 +2504,9 @@ private:
     u32 active_texture_unit_ = 0;
     u32 max_texture_units_ = 1;
     u32 max_texture_size_ = 2048;
+    bool s3tc_supported_ = false;
+    bool bptc_supported_ = false;
+    bool astc_ldr_supported_ = false;
     u32 max_uniform_buffer_bindings_ = 1;
     u32 max_vertex_attribs_ = 16;
     u32 max_samples_ = 1;

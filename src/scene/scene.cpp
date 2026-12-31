@@ -271,6 +271,70 @@ bool Scene::build_render_list(const world::Frustum &frustum, const vec3 &eye,
     return !out.empty();
 }
 
+bool Scene::build_instance_batches(std::vector<InstanceBatch> &out,
+                                   const InstanceBatchCull *cull) const
+{
+    out.clear();
+    for (EntityId id : world_.entities()) {
+        const InstanceGroupComponent *group = world_.get<InstanceGroupComponent>(id);
+        if (!group || group->mesh_name.empty() || group->transforms.empty()) continue;
+        const resource::MeshResource *mesh = registry_.find_mesh(group->mesh_name);
+        if (!mesh) continue;
+        const MeshRendererComponent *mr = world_.get<MeshRendererComponent>(id);
+        const Aabb &local = mesh->cpu.bounds;
+
+        std::vector<InstanceItem> visible;
+        visible.reserve(group->transforms.size());
+        for (std::size_t i = 0; i < group->transforms.size(); ++i) {
+            const mat4 &m = group->transforms[i];
+            if (cull && local.valid()) {
+                const f32 xs[2] = {local.lo.x, local.hi.x};
+                const f32 ys[2] = {local.lo.y, local.hi.y};
+                const f32 zs[2] = {local.lo.z, local.hi.z};
+                Aabb wb;
+                for (f32 x : xs) {
+                    for (f32 y : ys) {
+                        for (f32 z : zs) wb.expand(m.transform_point({x, y, z}));
+                    }
+                }
+                if (cull->frustum && !cull->frustum->is_visible(wb)) continue;
+                if (cull->max_distance > 0.0f &&
+                    (wb.center() - cull->eye).length() > cull->max_distance) {
+                    continue;
+                }
+            }
+            InstanceItem item;
+            item.model = m;
+            if (i < group->tints.size()) item.tint = group->tints[i];
+            if (i < group->emissives.size()) item.emissive = group->emissives[i];
+            visible.push_back(item);
+        }
+        if (visible.empty()) continue;
+
+        for (u32 s = 0; s < mesh->cpu.submeshes.size(); ++s) {
+            const auto &sub = mesh->cpu.submeshes[s];
+            InstanceBatch batch;
+            batch.entity = id;
+            batch.mesh_name = group->mesh_name;
+            batch.submesh_index = s;
+            batch.emissive = mr ? mr->emissive : false;
+            batch.emissive_scale = mr ? mr->emissive_scale : 1.0f;
+            batch.tint = mr ? mr->tint : vec4{1, 1, 1, 1};
+            batch.instances = visible;
+            std::string material_name = sub.vslot_name;
+            if (mr) {
+                auto it = mr->slot_overrides.find(sub.vslot_name);
+                if (it != mr->slot_overrides.end()) material_name = it->second;
+            }
+            batch.material_name = std::move(material_name);
+            const resource::MaterialResource *mat = registry_.find_material(batch.material_name);
+            batch.pipeline_kind = mat ? mat->slot.pipeline : "textured";
+            out.push_back(std::move(batch));
+        }
+    }
+    return !out.empty();
+}
+
 bool Scene::raycast(const Ray &ray, f32 max_dist, RaycastResult &out) const
 {
     out = RaycastResult{};

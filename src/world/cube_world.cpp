@@ -312,41 +312,16 @@ bool CubeWorld::raycast(const Ray &ray, f32 max_dist, CubeRayHit &out) const
     return false;
 }
 
-bool CubeWorld::build_mesh(resource::MeshData &out, f32 cube_scale) const
+void CubeWorld::collect_faces(std::vector<CubeFace> &out, f32 cube_scale) const
 {
-    out = resource::MeshData{};
-    if (!valid() || cube_scale <= 0.0f) return false;
+    out.clear();
+    if (!valid() || cube_scale <= 0.0f) return;
     std::vector<CubeLeaf> leaves;
     collect_leaves(leaves);
     std::sort(leaves.begin(), leaves.end(), [](const CubeLeaf &a, const CubeLeaf &b) {
         return std::tie(a.level, a.ox, a.oy, a.oz) <
                std::tie(b.level, b.ox, b.oy, b.oz);
     });
-    std::unordered_map<std::string, std::vector<u32>> groups;
-    auto push_quad = [&](const std::string &vslot,
-                         const std::array<vec3, 4> &p,
-                         const vec3 &normal,
-                         const std::array<vec2, 4> &uv,
-                         bool reverse) {
-        std::vector<u32> &idx = groups[vslot];
-        const u32 base = static_cast<u32>(out.vertices.size());
-        for (int k = 0; k < 4; ++k) {
-            resource::ObjVertex v;
-            v.pos = p[k];
-            v.normal = normal;
-            v.uv = uv[k];
-            out.vertices.push_back(v);
-            out.bounds.expand(v.pos);
-        }
-        if (reverse) {
-            idx.push_back(base + 0); idx.push_back(base + 2); idx.push_back(base + 1);
-            idx.push_back(base + 0); idx.push_back(base + 3); idx.push_back(base + 2);
-        } else {
-            idx.push_back(base + 0); idx.push_back(base + 1); idx.push_back(base + 2);
-            idx.push_back(base + 0); idx.push_back(base + 2); idx.push_back(base + 3);
-        }
-    };
-
     const auto &face_defs = faces();
     for (const CubeLeaf &leaf : leaves) {
         const f32 s = static_cast<f32>(leaf.side) * cube_scale;
@@ -354,59 +329,97 @@ bool CubeWorld::build_mesh(resource::MeshData &out, f32 cube_scale) const
                           static_cast<f32>(leaf.oy) * cube_scale,
                           static_cast<f32>(leaf.oz) * cube_scale};
         const std::string vslot = vslot_for(leaf.node.kind, leaf.node.material);
+        auto push = [&](const std::array<vec3, 4> &p, const vec3 &normal,
+                        const std::array<vec2, 4> &uv, bool reverse, int face_index = -1) {
+            CubeFace f;
+            f.vslot_name = vslot;
+            f.kind = leaf.node.kind;
+            f.material = leaf.node.material;
+            f.ox = leaf.ox; f.oy = leaf.oy; f.oz = leaf.oz;
+            f.side = leaf.side;
+            f.corners = p;
+            f.normal = normal;
+            f.uv = uv;
+            f.reverse = reverse;
+            if (face_index >= 0 && face_index < 6 && leaf.node.face_has_uv[face_index]) {
+                f.lm_id = leaf.node.face_lm_id[face_index];
+                f.corner_uv = leaf.node.face_corner_uv[face_index];
+                f.has_corner_uv = true;
+            }
+            out.push_back(std::move(f));
+        };
         if (leaf.node.kind == CubeKind::Solid) {
-            for (const FaceDef &f : face_defs) {
-                const i32 nx = f.dx > 0 ? leaf.ox + leaf.side
-                             : (f.dx < 0 ? leaf.ox - 1 : leaf.ox + leaf.side / 2);
-                const i32 ny = f.dy > 0 ? leaf.oy + leaf.side
-                             : (f.dy < 0 ? leaf.oy - 1 : leaf.oy + leaf.side / 2);
-                const i32 nz = f.dz > 0 ? leaf.oz + leaf.side
-                             : (f.dz < 0 ? leaf.oz - 1 : leaf.oz + leaf.side / 2);
+            for (int fi = 0; fi < 6; ++fi) {
+                const FaceDef &fd = face_defs[fi];
+                const i32 nx = fd.dx > 0 ? leaf.ox + leaf.side
+                             : (fd.dx < 0 ? leaf.ox - 1 : leaf.ox + leaf.side / 2);
+                const i32 ny = fd.dy > 0 ? leaf.oy + leaf.side
+                             : (fd.dy < 0 ? leaf.oy - 1 : leaf.oy + leaf.side / 2);
+                const i32 nz = fd.dz > 0 ? leaf.oz + leaf.side
+                             : (fd.dz < 0 ? leaf.oz - 1 : leaf.oz + leaf.side / 2);
                 CubeNode nb;
                 if (get_cube(nx, ny, nz, nb) && nb.kind == CubeKind::Solid) continue;
                 std::array<vec3, 4> p;
-                std::array<vec2, 4> uv;
-                for (int k = 0; k < 4; ++k) {
-                    p[k] = origin + f.corners[k] * s;
-                    uv[k] = f.uvs[k];
-                }
-                push_quad(vslot, p, f.normal, uv, false);
+                for (int k = 0; k < 4; ++k) p[k] = origin + fd.corners[k] * s;
+                push(p, fd.normal, fd.uvs, false, fi);
             }
         } else if (leaf.node.kind == CubeKind::Water) {
-            // 水面：仅顶面，略微下沉
-            const FaceDef &f = face_defs[2];
+            const FaceDef &fd = face_defs[2];
             std::array<vec3, 4> p;
             for (int k = 0; k < 4; ++k) {
-                p[k] = origin + f.corners[k] * s;
+                p[k] = origin + fd.corners[k] * s;
                 p[k].y -= s * 0.1f;
             }
-            push_quad(vslot, p, f.normal, f.uvs, false);
+            push(p, fd.normal, fd.uvs, false, 2);
         } else if (leaf.node.kind == CubeKind::Grass) {
-            // 草：两片交叉竖直四边形
             const vec3 b0 = origin;
             const vec3 b1 = origin + vec3{s, 0, s};
             const vec3 t0 = origin + vec3{0, s, 0};
             const vec3 t1 = origin + vec3{s, s, s};
-            const vec3 n0 = vec3{1, 0, -1}.normalized();
-            push_quad(vslot, {b0, b1, t1, t0}, n0,
-                      {{{0, 0}, {1, 0}, {1, 1}, {0, 1}}}, false);
+            push({b0, b1, t1, t0}, vec3{1, 0, -1}.normalized(),
+                 {{{0, 0}, {1, 0}, {1, 1}, {0, 1}}}, false);
             const vec3 b2 = origin + vec3{0, 0, s};
             const vec3 b3 = origin + vec3{s, 0, 0};
             const vec3 t2 = origin + vec3{s, s, 0};
             const vec3 t3 = origin + vec3{0, s, s};
-            const vec3 n1 = vec3{1, 0, 1}.normalized();
-            push_quad(vslot, {b2, b3, t2, t3}, n1,
-                      {{{0, 0}, {1, 0}, {1, 1}, {0, 1}}}, false);
+            push({b2, b3, t2, t3}, vec3{1, 0, 1}.normalized(),
+                 {{{0, 0}, {1, 0}, {1, 1}, {0, 1}}}, false);
         } else if (leaf.node.kind == CubeKind::Sky) {
-            // 天空：6 个面法线朝内
-            for (const FaceDef &f : face_defs) {
+            for (const FaceDef &fd : face_defs) {
                 std::array<vec3, 4> p;
-                for (int k = 0; k < 4; ++k) p[k] = origin + f.corners[k] * s;
-                push_quad(vslot, p, -f.normal, f.uvs, true);
+                for (int k = 0; k < 4; ++k) p[k] = origin + fd.corners[k] * s;
+                push(p, -fd.normal, fd.uvs, true);
             }
         }
     }
+}
 
+bool CubeWorld::build_mesh(resource::MeshData &out, f32 cube_scale) const
+{
+    out = resource::MeshData{};
+    if (!valid() || cube_scale <= 0.0f) return false;
+    std::vector<CubeFace> faces_list;
+    collect_faces(faces_list, cube_scale);
+    std::unordered_map<std::string, std::vector<u32>> groups;
+    for (const CubeFace &f : faces_list) {
+        std::vector<u32> &idx = groups[f.vslot_name];
+        const u32 base = static_cast<u32>(out.vertices.size());
+        for (int k = 0; k < 4; ++k) {
+            resource::ObjVertex v;
+            v.pos = f.corners[k];
+            v.normal = f.normal;
+            v.uv = f.uv[k];
+            out.vertices.push_back(v);
+            out.bounds.expand(v.pos);
+        }
+        if (f.reverse) {
+            idx.push_back(base + 0); idx.push_back(base + 2); idx.push_back(base + 1);
+            idx.push_back(base + 0); idx.push_back(base + 3); idx.push_back(base + 2);
+        } else {
+            idx.push_back(base + 0); idx.push_back(base + 1); idx.push_back(base + 2);
+            idx.push_back(base + 0); idx.push_back(base + 2); idx.push_back(base + 3);
+        }
+    }
     if (out.vertices.empty()) return false;
     for (const auto &kv : groups) {
         if (kv.second.empty()) continue;

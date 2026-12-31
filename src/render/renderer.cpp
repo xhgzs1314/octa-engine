@@ -1343,6 +1343,50 @@ void main()
 }
 )GLSL";
 
+const char *kMeshInstancedVertexShader = R"GLSL(
+#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUV;
+layout(location = 3) in mat4 aModel;
+layout(location = 7) in vec4 aTint;
+layout(location = 8) in vec4 aParams;
+uniform mat4 uVP;
+out vec3 vNormal;
+out vec2 vUV;
+out vec4 vTint;
+out float vEmissive;
+void main()
+{
+    vNormal = mat3(aModel) * aNormal;
+    vUV = aUV;
+    vTint = aTint;
+    vEmissive = aParams.x;
+    gl_Position = uVP * aModel * vec4(aPos, 1.0);
+}
+)GLSL";
+
+const char *kMeshInstancedFragmentShader = R"GLSL(
+#version 330 core
+in vec3 vNormal;
+in vec2 vUV;
+in vec4 vTint;
+in float vEmissive;
+uniform sampler2D uTexture;
+uniform int uHasTexture;
+uniform vec4 uTint;
+uniform float uEmissive;
+out vec4 FragColor;
+void main()
+{
+    vec4 base = uHasTexture == 1 ? texture(uTexture, vUV) : vec4(1.0);
+    vec3 n = normalize(vNormal);
+    float diff = 0.45 + 0.55 * max(dot(n, normalize(vec3(0.35, 0.8, 0.45))), 0.0);
+    vec4 tint = uTint * vTint;
+    FragColor = vec4(base.rgb * tint.rgb * diff * uEmissive * vEmissive, base.a * tint.a);
+}
+)GLSL";
+
 const char *kMeshFragmentShader = R"GLSL(
 #version 330 core
 in vec3 vNormal;
@@ -1367,8 +1411,6 @@ in vec3 vNormal;
 in vec2 vUV;
 uniform sampler2D uTexture;
 uniform int uHasTexture;
-uniform sampler2D uLightmap;
-uniform int uHasLightmap;
 uniform vec4 uTint;
 uniform float uEmissive;
 out vec4 FragColor;
@@ -1377,9 +1419,55 @@ void main()
     vec4 base = uHasTexture == 1 ? texture(uTexture, vUV) : vec4(1.0);
     vec3 n = normalize(vNormal);
     float diff = 0.25 + 0.75 * max(dot(n, normalize(vec3(0.35, 0.8, 0.45))), 0.0);
-    vec3 lm = uHasLightmap == 1 ? texture(uLightmap, vUV * 0.25 + vec2(0.25)).rgb
-                                : vec3(1.0);
-    FragColor = vec4(base.rgb * uTint.rgb * diff * lm * uEmissive, base.a * uTint.a);
+    FragColor = vec4(base.rgb * uTint.rgb * diff * 0.85 * uEmissive, base.a * uTint.a);
+}
+)GLSL";
+
+const char *kCubeLmLitVertexShader = R"GLSL(
+#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUV;
+layout(location = 3) in vec2 aLmUV;
+uniform mat4 uMVP;
+out vec3 vNormal;
+out vec2 vUV;
+out vec2 vLmUV;
+void main()
+{
+    vNormal = mat3(uMVP) * aNormal;
+    vUV = aUV;
+    vLmUV = aLmUV;
+    gl_Position = uMVP * vec4(aPos, 1.0);
+}
+)GLSL";
+
+const char *kCubeLmLitFragmentShader = R"GLSL(
+#version 330 core
+in vec3 vNormal;
+in vec2 vUV;
+in vec2 vLmUV;
+uniform sampler2D uTexture;
+uniform int uHasTexture;
+uniform sampler2D uLightmap;
+uniform int uHasLightmap;
+uniform sampler2D uDirectionMap;
+uniform int uHasDirection;
+uniform vec4 uTint;
+uniform float uEmissive;
+out vec4 FragColor;
+void main()
+{
+    vec4 base = uHasTexture == 1 ? texture(uTexture, vUV) : vec4(1.0);
+    vec3 lm = uHasLightmap == 1 ? texture(uLightmap, vLmUV).rgb : vec3(0.75);
+    float ndl = 0.9 + 0.1 * max(dot(normalize(vNormal), normalize(vec3(0.35, 0.8, 0.45))), 0.0);
+    float dir_mod = 1.0;
+    if (uHasDirection == 1) {
+        vec4 d = texture(uDirectionMap, vLmUV);
+        vec3 ld = normalize(d.rgb * 2.0 - 1.0);
+        dir_mod = 0.72 + 0.28 * max(dot(normalize(vNormal), ld), 0.0) + 0.22 * d.a;
+    }
+    FragColor = vec4(base.rgb * uTint.rgb * lm * dir_mod * ndl * uEmissive, base.a * uTint.a);
 }
 )GLSL";
 
@@ -1392,6 +1480,24 @@ bool create_mesh_pipelines(rhi::Device &device, MeshMaterialPipelines &out)
         {1, 3, 12, rhi::VertexAttribType::Float, 0},
         {2, 2, 24, rhi::VertexAttribType::Float, 0},
     };
+    const rhi::VertexAttribute lm_attrs[4] = {
+        {0, 3, 0, rhi::VertexAttribType::Float, 0},
+        {1, 3, 12, rhi::VertexAttribType::Float, 0},
+        {2, 2, 24, rhi::VertexAttribType::Float, 0},
+        {3, 2, 32, rhi::VertexAttribType::Float, 0},
+    };
+    // instanced 布局：32 字节顶点流 + 96 字节实例流（mat4 列 loc3..6，tint loc7，params loc8）
+    const rhi::VertexAttribute inst_attrs[9] = {
+        {0, 3, 0, rhi::VertexAttribType::Float, 0},
+        {1, 3, 12, rhi::VertexAttribType::Float, 0},
+        {2, 2, 24, rhi::VertexAttribType::Float, 0},
+        {3, 4, 0, rhi::VertexAttribType::Float, 1},
+        {4, 4, 16, rhi::VertexAttribType::Float, 1},
+        {5, 4, 32, rhi::VertexAttribType::Float, 1},
+        {6, 4, 48, rhi::VertexAttribType::Float, 1},
+        {7, 4, 64, rhi::VertexAttribType::Float, 1},
+        {8, 4, 80, rhi::VertexAttribType::Float, 1},
+    };
     out.textured = make_pipeline(device, kMeshVertexShader, kMeshFragmentShader,
                                  attrs, 3, 32, true, true, true, false);
     out.solid = make_pipeline(device, kMeshVertexShader, kMeshFragmentShader,
@@ -1400,18 +1506,113 @@ bool create_mesh_pipelines(rhi::Device &device, MeshMaterialPipelines &out)
                              attrs, 3, 32, true, true, false, false);
     out.cube_lit = make_pipeline(device, kMeshVertexShader, kCubeLitFragmentShader,
                                  attrs, 3, 32, true, true, false, false);
+    out.cube_lit_lm = make_pipeline(device, kCubeLmLitVertexShader, kCubeLmLitFragmentShader,
+                                    lm_attrs, 4, 40, true, true, false, false);
+    out.textured_instanced = make_pipeline(device, kMeshInstancedVertexShader,
+                                           kMeshInstancedFragmentShader, inst_attrs, 9, 32,
+                                           true, true, true, false, nullptr, 0, 96);
+    out.solid_instanced = make_pipeline(device, kMeshInstancedVertexShader,
+                                        kMeshInstancedFragmentShader, inst_attrs, 9, 32,
+                                        true, true, false, true, nullptr, 0, 96);
+    out.glow_instanced = make_pipeline(device, kMeshInstancedVertexShader,
+                                       kMeshInstancedFragmentShader, inst_attrs, 9, 32,
+                                       true, true, false, false, nullptr, 0, 96);
+    out.cube_lit_instanced = make_pipeline(device, kMeshInstancedVertexShader,
+                                           kCubeLitFragmentShader, inst_attrs, 9, 32,
+                                           true, true, false, false, nullptr, 0, 96);
     return out.textured != kInvalidHandle && out.solid != kInvalidHandle &&
-           out.glow != kInvalidHandle && out.cube_lit != kInvalidHandle;
+           out.glow != kInvalidHandle && out.cube_lit != kInvalidHandle &&
+           out.cube_lit_lm != kInvalidHandle && out.textured_instanced != kInvalidHandle &&
+           out.solid_instanced != kInvalidHandle && out.glow_instanced != kInvalidHandle &&
+           out.cube_lit_instanced != kInvalidHandle;
 }
 
 void destroy_mesh_pipelines(rhi::Device &device, MeshMaterialPipelines &pipes)
 {
-    const rhi::PipelineHandle all[4] = {pipes.textured, pipes.solid, pipes.glow,
-                                        pipes.cube_lit};
+    const rhi::PipelineHandle all[9] = {pipes.textured, pipes.solid, pipes.glow,
+                                        pipes.cube_lit, pipes.cube_lit_lm,
+                                        pipes.textured_instanced, pipes.solid_instanced,
+                                        pipes.glow_instanced, pipes.cube_lit_instanced};
     for (rhi::PipelineHandle p : all) {
         if (p != kInvalidHandle) device.destroy_pipeline(p);
     }
     pipes = MeshMaterialPipelines{};
+}
+
+bool render_instance_batches(rhi::Device &device, const scene::Scene &scene,
+                             const std::vector<scene::InstanceBatch> &batches,
+                             const mat4 &view_proj, const MeshMaterialPipelines &pipes,
+                             InstanceBatchStats *stats)
+{
+    InstanceBatchStats local;
+    if (stats) *stats = local;
+
+    rhi::BufferDesc ib_desc;
+    ib_desc.type = rhi::BufferType::Vertex;
+    ib_desc.usage = rhi::BufferUsage::Dynamic;
+    ib_desc.size_bytes = sizeof(scene::InstanceItem) * scene::kInstanceChunkSize;
+    const rhi::BufferHandle instance_vbo = device.create_buffer(ib_desc, nullptr);
+    if (instance_vbo == kInvalidHandle) return false;
+
+    bool ok = true;
+    for (const scene::InstanceBatch &batch : batches) {
+        const auto *mesh = scene.registry().find_mesh(batch.mesh_name);
+        if (!mesh || mesh->vbo == kInvalidHandle || mesh->ibo == kInvalidHandle ||
+            batch.submesh_index >= mesh->cpu.submeshes.size() || batch.instances.empty()) {
+            continue;
+        }
+        rhi::PipelineHandle pipe = pipes.textured_instanced;
+        if (batch.pipeline_kind == "glow") pipe = pipes.glow_instanced;
+        else if (batch.pipeline_kind == "solid" || batch.pipeline_kind == "panel") {
+            pipe = pipes.solid_instanced;
+        }
+        if (pipe == kInvalidHandle) {
+            ok = false;
+            break;
+        }
+        const auto &sub = mesh->cpu.submeshes[batch.submesh_index];
+        const auto *mat = scene.registry().find_material(batch.material_name);
+        const bool has_tex = mat && mat->texture != kInvalidHandle &&
+                             batch.pipeline_kind != "solid" && batch.pipeline_kind != "panel";
+
+        device.bind_pipeline(pipe);
+        device.bind_sampler(0, kInvalidHandle);
+        device.bind_texture(0, has_tex ? mat->texture : kInvalidHandle);
+        device.set_uniform_mat4(pipe, "uVP", view_proj.m);
+        device.set_uniform_vec4(pipe, "uTint", batch.tint.x, batch.tint.y, batch.tint.z,
+                                batch.tint.w);
+        const f32 emissive = (mat ? mat->slot.emissive : 1.0f) *
+                             (batch.emissive ? batch.emissive_scale : 1.0f);
+        device.set_uniform_f32(pipe, "uEmissive", emissive);
+        device.set_uniform_i32(pipe, "uHasTexture", has_tex ? 1 : 0);
+        device.set_uniform_i32(pipe, "uTexture", 0);
+
+        const u32 total = static_cast<u32>(batch.instances.size());
+        for (u32 first = 0; first < total; first += scene::kInstanceChunkSize) {
+            const u32 count = std::min(scene::kInstanceChunkSize, total - first);
+            if (!device.update_buffer(instance_vbo, batch.instances.data() + first,
+                                      count * static_cast<u32>(sizeof(scene::InstanceItem)),
+                                      0)) {
+                ok = false;
+                break;
+            }
+            device.bind_vertex_buffer(mesh->vbo);
+            device.bind_instance_buffer(instance_vbo);
+            device.bind_index_buffer(mesh->ibo);
+            device.draw_indexed_instanced(rhi::PrimitiveType::Triangles, sub.index_count,
+                                          rhi::IndexType::U32, count,
+                                          sub.index_offset * sizeof(u32));
+            local.instances += count;
+            ++local.draw_calls;
+        }
+        if (!ok) break;
+        ++local.batches;
+    }
+    device.bind_instance_buffer(kInvalidHandle);
+    device.bind_texture(0, kInvalidHandle);
+    device.destroy_buffer(instance_vbo);
+    if (stats) *stats = local;
+    return ok;
 }
 
 bool render_scene_items(rhi::Device &device, const scene::Scene &scene,
@@ -1507,10 +1708,7 @@ bool render_cube_world(rhi::Device &device, const world::CubeWorld &world,
         device.set_uniform_f32(pipe, "uEmissive", 1.0f);
         device.set_uniform_i32(pipe, "uHasTexture", 0);
         device.set_uniform_i32(pipe, "uTexture", 0);
-        if (pipe == pipes.cube_lit) {
-            device.set_uniform_i32(pipe, "uHasLightmap", has_lm ? 1 : 0);
-            device.set_uniform_i32(pipe, "uLightmap", 1);
-        }
+        (void)has_lm;
         device.draw_indexed(rhi::PrimitiveType::Triangles, sub.index_count,
                             rhi::IndexType::U32, sub.index_offset * sizeof(u32));
         local_stats.triangles += sub.index_count / 3u;
@@ -1531,6 +1729,119 @@ bool render_cube_world(rhi::Device &device, const world::CubeWorld &world,
     device.destroy_buffer(vbo);
     device.bind_texture(0, kInvalidHandle);
     device.bind_texture(1, kInvalidHandle);
+    if (stats) *stats = local_stats;
+    return ok;
+}
+
+bool render_cube_world(rhi::Device &device, const world::CubeWorld &world,
+                       const mat4 &view_proj, const MeshMaterialPipelines &pipes,
+                       const CubeRenderDesc &desc, CubeRenderStats *stats)
+{
+    CubeRenderStats local_stats;
+    if (stats) *stats = CubeRenderStats{};
+    if (!desc.lightmaps || pipes.cube_lit_lm == kInvalidHandle) return false;
+
+    world::LightmappedCubeMesh mesh;
+    const world::Pvs *pvs = desc.cull_by_pvs ? desc.pvs : nullptr;
+    if (!build_lightmapped_cube_mesh(world, *desc.lightmaps, mesh, 1.0f, pvs, desc.eye)) {
+        return false;
+    }
+    local_stats.culled_by_pvs = mesh.culled_faces * 2u;
+
+    rhi::BufferDesc vbo_desc;
+    vbo_desc.type = rhi::BufferType::Vertex;
+    vbo_desc.usage = rhi::BufferUsage::Static;
+    vbo_desc.size_bytes = static_cast<u32>(mesh.vertices.size() * sizeof(world::CubeVertex));
+    const rhi::BufferHandle vbo = device.create_buffer(vbo_desc, mesh.vertices.data());
+    if (vbo == kInvalidHandle) return false;
+    rhi::BufferDesc ibo_desc;
+    ibo_desc.type = rhi::BufferType::Index;
+    ibo_desc.usage = rhi::BufferUsage::Static;
+    ibo_desc.size_bytes = static_cast<u32>(mesh.indices.size() * sizeof(u32));
+    const rhi::BufferHandle ibo = device.create_buffer(ibo_desc, mesh.indices.data());
+    if (ibo == kInvalidHandle) {
+        device.destroy_buffer(vbo);
+        return false;
+    }
+
+    const bool query_started = desc.query != kInvalidHandle &&
+                               device.begin_occlusion_query(desc.query);
+    bool ok = true;
+    for (std::size_t si = 0; si < mesh.submeshes.size(); ++si) {
+        const auto &sub = mesh.submeshes[si];
+        rhi::PipelineHandle pipe = pipes.cube_lit_lm;
+        if (sub.vslot_name == "cube_water" || sub.vslot_name == "cube_grass" ||
+            sub.vslot_name == "cube_sky") {
+            pipe = pipes.glow;
+        }
+        if (pipe == kInvalidHandle) { ok = false; break; }
+        // 渐进遮挡调度：PVS + 动态遮挡 + 跳帧 GPU 查询预算
+        bool vis_query = false;
+        const u32 vid = desc.visibility_id_base + static_cast<u32>(si);
+        if (desc.visibility) {
+            const Aabb bounds = si < mesh.submesh_bounds.size()
+                                    ? mesh.submesh_bounds[si] : Aabb{};
+            if (!desc.visibility->should_render(vid, bounds)) continue;
+            vis_query = desc.visibility->begin_query(vid, device);
+        }
+        device.bind_pipeline(pipe);
+        device.bind_vertex_buffer(vbo);
+        device.bind_index_buffer(ibo);
+        device.bind_sampler(0, kInvalidHandle);
+        device.bind_sampler(1, kInvalidHandle);
+        device.bind_sampler(2, kInvalidHandle);
+        device.bind_texture(0, kInvalidHandle);
+        bool has_lm = false;
+        if (pipe == pipes.cube_lit_lm && desc.lightmap_textures &&
+            sub.atlas_id < desc.lightmap_textures->size()) {
+            const rhi::TextureHandle tex = (*desc.lightmap_textures)[sub.atlas_id];
+            if (tex != kInvalidHandle) {
+                device.bind_texture(1, tex);
+                has_lm = true;
+            }
+        }
+        if (!has_lm) device.bind_texture(1, kInvalidHandle);
+        bool has_dir = false;
+        if (pipe == pipes.cube_lit_lm && desc.direction_textures &&
+            sub.atlas_id < desc.direction_textures->size()) {
+            const rhi::TextureHandle dtex = (*desc.direction_textures)[sub.atlas_id];
+            if (dtex != kInvalidHandle) {
+                device.bind_texture(2, dtex);
+                has_dir = true;
+            }
+        }
+        if (!has_dir) device.bind_texture(2, kInvalidHandle);
+        device.set_uniform_mat4(pipe, "uMVP", view_proj.m);
+        device.set_uniform_vec4(pipe, "uTint", 1.0f, 1.0f, 1.0f, 1.0f);
+        device.set_uniform_f32(pipe, "uEmissive", 1.0f);
+        device.set_uniform_i32(pipe, "uHasTexture", 0);
+        device.set_uniform_i32(pipe, "uTexture", 0);
+        if (pipe == pipes.cube_lit_lm) {
+            device.set_uniform_i32(pipe, "uHasLightmap", has_lm ? 1 : 0);
+            device.set_uniform_i32(pipe, "uLightmap", 1);
+            device.set_uniform_i32(pipe, "uHasDirection", has_dir ? 1 : 0);
+            device.set_uniform_i32(pipe, "uDirectionMap", 2);
+        }
+        device.draw_indexed(rhi::PrimitiveType::Triangles, sub.index_count,
+                            rhi::IndexType::U32, sub.index_offset * sizeof(u32));
+        if (vis_query) desc.visibility->end_query(vid, device);
+        local_stats.triangles += sub.index_count / 3u;
+        ++local_stats.draw_calls;
+    }
+    if (query_started) {
+        device.end_occlusion_query(desc.query);
+        local_stats.occlusion_ready =
+            device.occlusion_query_result(desc.query, local_stats.occlusion_samples);
+        for (int tries = 0; tries < 16 && !local_stats.occlusion_ready; ++tries) {
+            local_stats.occlusion_ready =
+                device.occlusion_query_result(desc.query, local_stats.occlusion_samples);
+        }
+    }
+    device.destroy_buffer(ibo);
+    device.destroy_buffer(vbo);
+    device.bind_texture(0, kInvalidHandle);
+    device.bind_texture(1, kInvalidHandle);
+    device.bind_texture(2, kInvalidHandle);
     if (stats) *stats = local_stats;
     return ok;
 }

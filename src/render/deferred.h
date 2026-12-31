@@ -5,6 +5,8 @@
 #include "rhi/rhi.h"
 #include "scene/scene.h"
 #include "world/frustum.h"
+#include "world/lightmap.h"
+#include "world/pvs.h"
 
 #include <string>
 #include <vector>
@@ -38,6 +40,16 @@ struct DeferredStats {
     f32 gpu_ms = 0.0f;            // 完整延迟渲染 GPU 计时（毫秒）
 };
 
+// 延迟路径可选的 cube 世界绑定（与 Scene 静态网格共同进入阴影 pass 与 G-buffer）
+struct DeferredCubeBinding {
+    const world::CubeWorld *world = nullptr;
+    const world::LightmapSet *lightmaps = nullptr;
+    const std::vector<rhi::TextureHandle> *lightmap_textures = nullptr;
+    const world::Pvs *pvs = nullptr;
+    vec3 eye{};
+    bool enabled() const { return world != nullptr; }
+};
+
 // 延迟渲染器：
 // 1) 方向光阴影 pass（深度专用 1024/512 深度纹理 FBO）
 // 2) G-buffer MRT pass（albedo / world normal / emissive+aux 三张 RGBA16F + 深度纹理，
@@ -54,19 +66,25 @@ public:
     bool init(rhi::Device &device, u32 width, u32 height, u32 shadow_size = 512);
     void shutdown(rhi::Device &device);
     bool resize(rhi::Device &device, u32 width, u32 height);
+    void set_cube_binding(const DeferredCubeBinding &binding) { cube_binding_ = binding; }
+    bool has_cube_binding() const { return cube_binding_.enabled(); }
 
-    // 完整链路；win_w/win_h 为默认帧缓冲尺寸（0 表示沿用 width/height）
+    // 完整链路；win_w/win_h 为默认帧缓冲尺寸（0 表示沿用 width/height）；
+    // instances 传入 Scene::build_instance_batches 结果则阴影与 G-buffer 同时绘制实例组
     bool render(rhi::Device &device, const scene::Scene &scene, const world::Frustum &frustum,
                 const vec3 &eye, const mat4 &view, const mat4 &proj, u32 win_w, u32 win_h,
-                const DeferredConfig &cfg, DeferredStats *stats = nullptr);
+                const DeferredConfig &cfg, DeferredStats *stats = nullptr,
+                const std::vector<scene::InstanceBatch> *instances = nullptr);
 
     // 分阶段接口（供 verify 单独检查中间结果）
     bool render_shadow(rhi::Device &device, const scene::Scene &scene, const DeferredConfig &cfg,
-                       DeferredStats *stats = nullptr);
+                       DeferredStats *stats = nullptr,
+                       const std::vector<scene::InstanceBatch> *instances = nullptr);
     bool render_gbuffer(rhi::Device &device, const scene::Scene &scene,
                         const world::Frustum &frustum, const vec3 &eye, const mat4 &view,
                         const mat4 &proj, const DeferredConfig &cfg,
-                        DeferredStats *stats = nullptr);
+                        DeferredStats *stats = nullptr,
+                        const std::vector<scene::InstanceBatch> *instances = nullptr);
     bool render_lighting(rhi::Device &device, const scene::Scene &scene,
                          const DeferredConfig &cfg, DeferredStats *stats = nullptr);
     bool render_composite(rhi::Device &device, u32 win_w, u32 win_h, const DeferredConfig &cfg);
@@ -106,7 +124,13 @@ private:
     rhi::PipelineHandle gbuffer_pipeline_ = kInvalidHandle;
     rhi::PipelineHandle lighting_pipeline_ = kInvalidHandle;
     rhi::PipelineHandle composite_pipeline_ = kInvalidHandle;
+    rhi::PipelineHandle cube_shadow_pipeline_ = kInvalidHandle;
+    rhi::PipelineHandle cube_gbuffer_pipeline_ = kInvalidHandle;
+    rhi::PipelineHandle shadow_instanced_pipeline_ = kInvalidHandle;
+    rhi::PipelineHandle gbuffer_instanced_pipeline_ = kInvalidHandle;
     rhi::BufferHandle fullscreen_vbo_ = kInvalidHandle;
+    rhi::BufferHandle instance_vbo_ = kInvalidHandle;
+    DeferredCubeBinding cube_binding_;
 
     mat4 light_view_proj_{};
     mat4 inv_view_proj_{};

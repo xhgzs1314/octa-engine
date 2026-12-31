@@ -2,10 +2,13 @@
 #include "core/log.h"
 #include "platform/paths.h"
 #include "rhi/gl/gl_device.h"
+#include "security/cfi.h"
 #include "world/frustum.h"
 
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 
 namespace octa::app {
 
@@ -60,6 +63,11 @@ void register_engine_cvars(ConfigRegistry &config)
     // M9 渲染路径与延迟渲染开关：0=forward 原链路，1=deferred（G-buffer/法线/阴影）
     num("render.deferred", 0, 0, 1, VarFlags::Persist);
     num("render.shadows", 1, 0, 1, VarFlags::Persist);
+    num("render.cube_pvs", 1, 0, 1, VarFlags::Persist);
+    num("render.cube_occlusion", 1, 0, 1, VarFlags::Persist);
+    num("render.cube_direction_maps", 0, 0, 1, VarFlags::Persist);
+    num("render.cube_bounce_passes", 0, 0, 4, VarFlags::Persist);
+    num("render.instance_max_distance", 0, 0, 100000, VarFlags::Persist);
     // 只读引擎版本信息
     str("engine.version", "M9", VarFlags::ReadOnly);
 }
@@ -162,9 +170,45 @@ void Engine::register_commands()
         out = "whitelisted commands: quit echo help config.write config.reload scene.load "
               "scene.save scene.create scene.switch scene.destroy scene.list texture.reload "
               "script.reload entity.create entity.destroy entity.move entity.select editor.undo "
-              "editor.redo prefab.save prefab.spawn";
+              "editor.redo prefab.save prefab.spawn world.load world.bake world.pvs world.dirty";
         log(LogLevel::Info, "%s", out.c_str());
         return true;
+    });
+    add("world.load", "s", [](const std::vector<std::string> &args, void *user,
+                              std::string &out) {
+        auto *e = static_cast<Engine *>(user);
+        out = args[1];
+        return e->load_world_file(args[1]);
+    });
+    add("world.bake", "", [](const std::vector<std::string> &, void *user,
+                             std::string &out) {
+        auto *e = static_cast<Engine *>(user);
+        const bool ok = e->bake_world_lightmaps();
+        out = ok ? "world lightmaps baked" : "world lightmap bake failed";
+        return ok;
+    });
+    add("world.pvs", "", [](const std::vector<std::string> &, void *user,
+                            std::string &out) {
+        auto *e = static_cast<Engine *>(user);
+        if (!e->has_cube_world()) { out = "no cube world"; return false; }
+        const bool ok = e->cube_pvs().compute_from_world(e->cube_world(), 8);
+        out = ok ? "pvs recomputed" : "pvs compute failed";
+        return ok;
+    });
+    add("world.dirty", "ffffff", [](const std::vector<std::string> &args, void *user,
+                                    std::string &out) {
+        auto *e = static_cast<Engine *>(user);
+        const f32 lo[3] = {std::stof(args[1]), std::stof(args[2]), std::stof(args[3])};
+        const f32 hi[3] = {std::stof(args[4]), std::stof(args[5]), std::stof(args[6])};
+        const std::vector<Aabb> boxes{{lo[0] < hi[0] ? lo[0] : hi[0],
+                                       lo[1] < hi[1] ? lo[1] : hi[1],
+                                       lo[2] < hi[2] ? lo[2] : hi[2]},
+                                      {lo[0] > hi[0] ? lo[0] : hi[0],
+                                       lo[1] > hi[1] ? lo[1] : hi[1],
+                                       lo[2] > hi[2] ? lo[2] : hi[2]}};
+        const bool ok = e->rebuild_world_lighting(boxes);
+        out = ok ? "dirty lightmaps rebuilt" : "dirty rebuild failed";
+        return ok;
     });
     add("config.write", "s", [](const std::vector<std::string> &args, void *user,
                                 std::string &out) {
@@ -399,6 +443,8 @@ bool Engine::init(const EngineDesc &desc)
     }
 
     pending_scene_path_ = desc.scene_path;  // 需等 init_graphics 建立资源/场景后加载
+    pending_world_path_ = desc.world_path;
+    pending_cube_demo_ = desc.cube_demo;
     initialized_ = true;
     return true;
 }
@@ -485,6 +531,52 @@ bool Engine::init_graphics(const script::SceneConfig &cfg)
         shutdown();
         return false;
     }
+    if (pending_cube_demo_) {
+        world::CubeWorld cw(4);
+        for (i32 x = 1; x <= 14; ++x) {
+            for (i32 z = 1; z <= 14; ++z) cw.set_cube(x, 1, z, world::CubeKind::Solid, 1);
+        }
+        for (i32 y = 2; y <= 8; ++y) {
+            for (i32 z = 2; z <= 8; ++z) cw.set_cube(6, y, z, world::CubeKind::Solid, 1);
+        }
+        cw.set_cube(4, 2, 4, world::CubeKind::Solid, 2);
+        cw.set_cube(10, 2, 10, world::CubeKind::Water, 3);
+        cw.set_cube(11, 2, 6, world::CubeKind::Grass, 4);
+        cw.set_cube(3, 10, 3, world::CubeKind::Sky, 5);
+        world::BakeLight sun;
+        sun.dir = {0.4f, -0.9f, 0.2f};
+        sun.intensity = 1.2f;
+        if (!set_cube_world(cw, {sun}) || !bake_world_lightmaps()) {
+            log(LogLevel::Error, "engine: cube demo setup failed");
+            shutdown();
+            return false;
+        }
+        config_.set_float("camera.eye.x", 18.0);
+        config_.set_float("camera.eye.y", 13.0);
+        config_.set_float("camera.eye.z", 22.0);
+        config_.set_float("camera.target.x", 7.5);
+        config_.set_float("camera.target.y", 3.0);
+        config_.set_float("camera.target.z", 7.5);
+        config_.set_float("camera.fov_deg", 55.0);
+        pending_cube_demo_ = false;
+    }
+    if (!pending_world_path_.empty()) {
+        const std::string path = pending_world_path_;
+        pending_world_path_.clear();
+        if (!load_world_file(path)) {
+            log(LogLevel::Error, "engine: failed to load world '%s'", path.c_str());
+            shutdown();
+            return false;
+        }
+        const f32 ext = static_cast<f32>(cube_world_->extent());
+        config_.set_float("camera.eye.x", ext * 1.15);
+        config_.set_float("camera.eye.y", ext * 0.85);
+        config_.set_float("camera.eye.z", ext * 1.25);
+        config_.set_float("camera.target.x", ext * 0.5);
+        config_.set_float("camera.target.y", ext * 0.25);
+        config_.set_float("camera.target.z", ext * 0.5);
+        config_.set_float("camera.fov_deg", 60.0);
+    }
     return true;
 }
 
@@ -522,6 +614,7 @@ bool Engine::save_scene(const std::string &path) const
 
 bool Engine::exec_command(const char *line, std::string &out)
 {
+    OCTA_SHADOW_CALL();
     return commands_.execute(line, out);
 }
 
@@ -535,9 +628,177 @@ void Engine::apply_scene_config(const script::SceneConfig &cfg)
     write_scene_config_to(config_, cfg);
 }
 
+namespace {
+
+void destroy_textures(rhi::Device &device, std::vector<rhi::TextureHandle> &handles)
+{
+    for (rhi::TextureHandle h : handles) {
+        if (h != kInvalidHandle) device.destroy_texture(h);
+    }
+    handles.clear();
+}
+
+bool upload_atlases(rhi::Device &device, const std::vector<world::LightmapData> &src,
+                    std::vector<rhi::TextureHandle> &dst,
+                    const std::vector<u32> *only = nullptr)
+{
+    if (!only) {
+        destroy_textures(device, dst);
+        dst.resize(src.size(), kInvalidHandle);
+    }
+    for (u32 i = 0; i < src.size(); ++i) {
+        if (only && std::find(only->begin(), only->end(), i) == only->end()) continue;
+        if (i < dst.size() && dst[i] != kInvalidHandle) device.destroy_texture(dst[i]);
+        rhi::TextureDesc td;
+        td.width = src[i].width;
+        td.height = src[i].height;
+        td.format = rhi::TextureFormat::RGBA8;
+        td.wrap_u = rhi::TextureWrap::ClampToEdge;
+        td.wrap_v = rhi::TextureWrap::ClampToEdge;
+        td.generate_mipmaps = false;
+        td.data = src[i].pixels.data();
+        dst[i] = device.create_texture(td);
+        if (dst[i] == kInvalidHandle) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+const world::VisibilityStats &Engine::last_visibility_stats() const
+{
+    static const world::VisibilityStats empty;
+    return visibility_ ? visibility_->stats() : empty;
+}
+
+void Engine::set_dynamic_occluders(std::vector<Aabb> boxes)
+{
+    if (cube_pvs_) cube_pvs_->set_dynamic_occluders(std::move(boxes));
+}
+
+bool Engine::set_cube_world(const world::CubeWorld &world,
+                            const std::vector<world::BakeLight> &lights)
+{
+    cube_world_.reset(new world::CubeWorld(world));
+    cube_pvs_.reset(new world::Pvs());
+    cube_pvs_->compute_from_world(*cube_world_, 8);
+    cube_baker_.reset(new world::LightmapBaker());
+    cube_lights_ = lights;
+    if (cube_lights_.empty()) {
+        world::BakeLight sun;
+        sun.dir = {0.4f, -0.9f, 0.2f};
+        sun.intensity = 1.2f;
+        cube_lights_.push_back(sun);
+    }
+    cube_lightmaps_ = world::LightmapSet{};
+    if (device_) {
+        destroy_textures(*device_, cube_lm_textures_);
+        destroy_textures(*device_, cube_dir_textures_);
+    }
+    visibility_.reset(new world::VisibilityScheduler());
+    if (device_) visibility_->init(*device_, 32, 8, 2);
+    cube_active_ = true;
+    if (deferred_) deferred_->set_cube_binding({});
+    log(LogLevel::Info, "engine: cube world set (extent=%u, pvs cells=%u)",
+        cube_world_->extent(), cube_pvs_->cell_count());
+    return true;
+}
+
+bool Engine::load_world_file(const std::string &path)
+{
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        log(LogLevel::Error, "engine: cannot read world file '%s'", path.c_str());
+        return false;
+    }
+    const std::vector<u8> bytes((std::istreambuf_iterator<char>(f)),
+                                std::istreambuf_iterator<char>());
+    world::OgzMap ogz;
+    if (!world::load_ogz(bytes, ogz)) {
+        log(LogLevel::Error, "engine: failed to decode .ogz map '%s'", path.c_str());
+        return false;
+    }
+    world::BakeLight sun;
+    sun.dir = {0.4f, -0.9f, 0.2f};
+    sun.intensity = 1.2f;
+    if (!set_cube_world(ogz.world, {sun})) return false;
+    world::LightmapSet ogz_lm;
+    if (world::build_ogz_lightmap_set(ogz, ogz_lm)) {
+        cube_lightmaps_ = ogz_lm;
+        if (device_) {
+            upload_atlases(*device_, cube_lightmaps_.atlases, cube_lm_textures_);
+            destroy_textures(*device_, cube_dir_textures_);
+        }
+        log(LogLevel::Info, "engine: loaded .ogz '%s' with %u built-in lightmaps (direct UV)",
+            path.c_str(), cube_lightmaps_.atlas_count());
+    } else if (!bake_world_lightmaps()) {
+        return false;
+    }
+    if (deferred_ && device_ && deferred_->initialized()) {
+        deferred_->set_cube_binding({cube_world_.get(), &cube_lightmaps_,
+                                     &cube_lm_textures_, cube_pvs_.get(),
+                                     cube_lights_.empty() ? vec3{} : cube_lights_[0].dir});
+    }
+    return true;
+}
+
+bool Engine::bake_world_lightmaps(const world::BakeParams &params)
+{
+    if (!cube_world_ || !cube_world_->valid()) return false;
+    world::BakeParams p = params;
+    f32 dir_flag = 0.0f, bounce = 0.0f;
+    config_.get_float("render.cube_direction_maps", dir_flag);
+    config_.get_float("render.cube_bounce_passes", bounce);
+    p.direction_maps = dir_flag > 0.5f;
+    p.bounce_passes = std::clamp(static_cast<u32>(bounce + 0.5f), 0u, 4u);
+    cube_baker_.reset(new world::LightmapBaker());
+    if (!cube_baker_->init(*cube_world_, cube_lights_, p)) {
+        log(LogLevel::Error, "engine: cube lightmap bake failed");
+        return false;
+    }
+    cube_lightmaps_ = cube_baker_->lightmaps();
+    if (device_) {
+        upload_atlases(*device_, cube_lightmaps_.atlases, cube_lm_textures_);
+        if (cube_lightmaps_.direction_atlases.empty()) {
+            destroy_textures(*device_, cube_dir_textures_);
+        } else {
+            upload_atlases(*device_, cube_lightmaps_.direction_atlases, cube_dir_textures_);
+        }
+    }
+    if (deferred_ && device_ && deferred_->initialized()) {
+        deferred_->set_cube_binding({cube_world_.get(), &cube_lightmaps_,
+                                     &cube_lm_textures_, cube_pvs_.get(),
+                                     cube_lights_.empty() ? vec3{} : cube_lights_[0].dir});
+    }
+    log(LogLevel::Info, "engine: cube lightmaps baked: atlases=%u surfaces=%u dir=%u bounce=%u",
+        cube_lightmaps_.atlas_count(), static_cast<u32>(cube_lightmaps_.surfaces.size()),
+        static_cast<u32>(cube_lightmaps_.direction_atlases.size()),
+        cube_lightmaps_.stats.bounce_passes);
+    return cube_lightmaps_.valid();
+}
+
+bool Engine::rebuild_world_lighting(const std::vector<Aabb> &dirty_boxes)
+{
+    if (!cube_world_ || !cube_baker_) return false;
+    std::vector<u32> dirty_atlases;
+    if (!cube_baker_->rebuild_dirty(dirty_boxes, cube_lights_, dirty_atlases)) return false;
+    cube_lightmaps_ = cube_baker_->lightmaps();
+    if (device_) {
+        upload_atlases(*device_, cube_lightmaps_.atlases, cube_lm_textures_, &dirty_atlases);
+        if (!cube_lightmaps_.direction_atlases.empty()) {
+            upload_atlases(*device_, cube_lightmaps_.direction_atlases,
+                           cube_dir_textures_, &dirty_atlases);
+        }
+    }
+    log(LogLevel::Info, "engine: rebuilt dirty cube lighting: dirty_faces=%u atlases=%u",
+        cube_baker_->last_dirty_faces(), static_cast<u32>(dirty_atlases.size()));
+    return true;
+}
+
 bool Engine::run_frame(f32 time_sec, const script::FrameOutput *frame_out,
                        u32 window_width, u32 window_height)
 {
+    OCTA_SHADOW_CALL();
     if (!graphics_ready_ || !device_ || !scene_manager_ || !scene_manager_->active()) return false;
     const script::SceneConfig cfg = read_scene_config();
     if (window_width == 0) window_width = std::max(1u, window_.width());
@@ -577,7 +838,76 @@ bool Engine::run_frame(f32 time_sec, const script::FrameOutput *frame_out,
     const bool timing = frame_timers_[timer_slot] != kInvalidHandle &&
                         device_->begin_gpu_timer(frame_timers_[timer_slot]);
     bool ok = false;
-    if (defer_flag > 0.5f) {
+    f32 instance_max_dist = 0.0f;
+    config_.get_float("render.instance_max_distance", instance_max_dist);
+    if (cube_active_ && cube_world_ && cube_world_->valid()) {
+        const mat4 proj = mat4::perspective(
+            radians(fov), static_cast<f32>(window_width) / static_cast<f32>(window_height),
+            0.1f, 1000.0f);
+        const mat4 view = mat4::look_at(eye, target, {0.0f, 1.0f, 0.0f});
+        f32 pvs_flag = 1.0f, occ_flag = 1.0f;
+        config_.get_float("render.cube_pvs", pvs_flag);
+        config_.get_float("render.cube_occlusion", occ_flag);
+        if (defer_flag > 0.5f) {
+            if (!deferred_) {
+                deferred_.reset(new render::DeferredRenderer());
+                if (!deferred_->init(*device_, window_width, window_height, 512)) {
+                    deferred_.reset();
+                    log(LogLevel::Error, "engine: deferred renderer init failed");
+                }
+            } else if (deferred_->width() != window_width || deferred_->height() != window_height) {
+                deferred_->resize(*device_, window_width, window_height);
+            }
+            if (deferred_ && deferred_->initialized()) {
+                world::Frustum frustum;
+                frustum.set_from_view_proj(proj * view);
+                render::DeferredConfig dcfg;
+                for (int i = 0; i < 4; ++i) dcfg.clear_color[i] = cfg.clear_color[i];
+                dcfg.shadow_size = 512;
+                dcfg.shadows = shadow_flag > 0.5f;
+                dcfg.normal_maps = true;
+                dcfg.exposure = cfg.post_exposure;
+                dcfg.vignette = cfg.post_vignette;
+                dcfg.tonemap_aces = static_cast<u32>(tm + 0.5f) == 1u;
+                deferred_->set_cube_binding({cube_world_.get(), &cube_lightmaps_,
+                                             &cube_lm_textures_,
+                                             pvs_flag > 0.5f ? cube_pvs_.get() : nullptr,
+                                             eye});
+                scene::InstanceBatchCull icull;
+                icull.frustum = &frustum;
+                icull.eye = eye;
+                icull.max_distance = instance_max_dist;
+                std::vector<scene::InstanceBatch> instance_batches;
+                active_scene.build_instance_batches(instance_batches, &icull);
+                ok = deferred_->render(*device_, active_scene, frustum, eye, view, proj,
+                                       window_width, window_height, dcfg, &deferred_stats_,
+                                       &instance_batches);
+                last_cube_stats_.draw_calls = deferred_stats_.geometry_draws;
+                last_cube_stats_.culled_by_pvs = cube_pvs_ && cube_pvs_->valid()
+                    ? static_cast<u32>(cube_pvs_->cell_count() -
+                                       cube_pvs_->visible_count(cube_pvs_->cell_of(eye))) * 2u
+                    : 0u;
+            }
+        } else {
+            if (visibility_ && visibility_->initialized()) {
+                visibility_->begin_frame(pvs_flag > 0.5f ? cube_pvs_.get() : nullptr, eye);
+                visibility_->poll(*device_);
+            }
+            device_->bind_framebuffer(kInvalidHandle);
+            device_->set_viewport(0, 0, window_width, window_height);
+            device_->clear(cfg.clear_color[0], cfg.clear_color[1], cfg.clear_color[2],
+                           cfg.clear_color[3]);
+            render::CubeRenderDesc desc;
+            desc.lightmaps = &cube_lightmaps_;
+            desc.lightmap_textures = &cube_lm_textures_;
+            if (!cube_dir_textures_.empty()) desc.direction_textures = &cube_dir_textures_;
+            desc.pvs = pvs_flag > 0.5f ? cube_pvs_.get() : nullptr;
+            desc.visibility = occ_flag > 0.5f ? visibility_.get() : nullptr;
+            desc.eye = eye;
+            ok = render::render_cube_world(*device_, *cube_world_, proj * view,
+                                           mesh_pipelines_, desc, &last_cube_stats_);
+        }
+    } else if (defer_flag > 0.5f) {
         if (!deferred_) {
             deferred_.reset(new render::DeferredRenderer());
             if (!deferred_->init(*device_, window_width, window_height, 512)) {
@@ -604,8 +934,14 @@ bool Engine::run_frame(f32 time_sec, const script::FrameOutput *frame_out,
             dcfg.exposure = cfg.post_exposure;
             dcfg.vignette = cfg.post_vignette;
             dcfg.tonemap_aces = static_cast<u32>(tm + 0.5f) == 1u;
+            scene::InstanceBatchCull icull;
+            icull.frustum = &frustum;
+            icull.eye = eye;
+            icull.max_distance = instance_max_dist;
+            std::vector<scene::InstanceBatch> instance_batches;
+            active_scene.build_instance_batches(instance_batches, &icull);
             ok = deferred_->render(*device_, active_scene, frustum, eye, view, proj, window_width,
-                                   window_height, dcfg, &deferred_stats_);
+                                   window_height, dcfg, &deferred_stats_, &instance_batches);
         }
     } else if (active_scene_items_mode()) {
         const mat4 proj = mat4::perspective(
@@ -616,12 +952,21 @@ bool Engine::run_frame(f32 time_sec, const script::FrameOutput *frame_out,
         frustum.set_from_view_proj(proj * view);
         std::vector<scene::RenderItem> items;
         active_scene.build_render_list(frustum, eye, items);
+        scene::InstanceBatchCull icull;
+        icull.frustum = &frustum;
+        icull.eye = eye;
+        icull.max_distance = instance_max_dist;
+        std::vector<scene::InstanceBatch> instance_batches;
+        active_scene.build_instance_batches(instance_batches, &icull);
         device_->bind_framebuffer(kInvalidHandle);
         device_->set_viewport(0, 0, window_width, window_height);
         device_->clear(cfg.clear_color[0], cfg.clear_color[1], cfg.clear_color[2],
                        cfg.clear_color[3]);
         ok = render::render_scene_items(*device_, active_scene, items, proj * view,
                                         mesh_pipelines_);
+        ok = render::render_instance_batches(*device_, active_scene, instance_batches,
+                                             proj * view, mesh_pipelines_) &&
+             ok;
     } else {
         render::CameraView camera;
         camera.eye = eye;
@@ -644,6 +989,12 @@ void Engine::shutdown()
             deferred_->shutdown(*device_);
             deferred_.reset();
         }
+        if (visibility_) {
+            visibility_->shutdown(*device_);
+            visibility_.reset();
+        }
+        destroy_textures(*device_, cube_lm_textures_);
+        destroy_textures(*device_, cube_dir_textures_);
         for (rhi::GpuTimerHandle &t : frame_timers_) {
             if (t != kInvalidHandle) {
                 device_->destroy_gpu_timer(t);
@@ -674,6 +1025,15 @@ void Engine::shutdown()
     graphics_ready_ = false;
     runtime_.reset();
     pending_scene_path_.clear();
+    pending_world_path_.clear();
+    pending_cube_demo_ = false;
+    cube_world_.reset();
+    cube_pvs_.reset();
+    cube_baker_.reset();
+    cube_lightmaps_ = world::LightmapSet{};
+    cube_lights_.clear();
+    cube_active_ = false;
+    last_cube_stats_ = render::CubeRenderStats{};
     vfs_.reset();
     // 日志文件由 main / 进程统一管理生命周期；Engine::shutdown 不再关闭全局日志文件，
     // 保证调用方在引擎关闭后仍可把汇总结果写入 --log 文件。

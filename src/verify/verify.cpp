@@ -38,7 +38,14 @@
 #include "world/lightmap.h"
 #include "world/ogz_loader.h"
 #include "world/pvs.h"
+#include "texcodec/texcodec.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -79,6 +86,66 @@ struct Verifier {
 u8 float_to_byte(f32 value)
 {
     return static_cast<u8>(clampf(value, 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+
+bool cpu_decode_bc7_cb(u32 width, u32 height, const u8 *block_data, u8 *rgba_out, void *)
+{
+    if (!block_data || !rgba_out || width == 0 || height == 0 || (width % 4) != 0 ||
+        (height % 4) != 0) {
+        return false;
+    }
+    const u32 bx = width / 4;
+    const u32 by = height / 4;
+    for (u32 y = 0; y < by; ++y) {
+        for (u32 x = 0; x < bx; ++x) {
+            texcodec::BlockPixels pixels{};
+            if (texcodec::bc7_decode_block(block_data + (y * bx + x) * 16, pixels) !=
+                texcodec::Status::Ok) {
+                return false;
+            }
+            for (u32 ty = 0; ty < 4; ++ty) {
+                for (u32 tx = 0; tx < 4; ++tx) {
+                    const texcodec::Rgba8 &c = pixels[ty][tx];
+                    u8 *dst = rgba_out + ((y * 4 + ty) * width + (x * 4 + tx)) * 4;
+                    dst[0] = c.r;
+                    dst[1] = c.g;
+                    dst[2] = c.b;
+                    dst[3] = c.a;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool cpu_decode_astc_cb(u32 width, u32 height, const u8 *block_data, u8 *rgba_out, void *)
+{
+    if (!block_data || !rgba_out || width == 0 || height == 0 || (width % 4) != 0 ||
+        (height % 4) != 0) {
+        return false;
+    }
+    const u32 bx = width / 4;
+    const u32 by = height / 4;
+    for (u32 y = 0; y < by; ++y) {
+        for (u32 x = 0; x < bx; ++x) {
+            texcodec::BlockPixels pixels{};
+            if (texcodec::astc4x4_decode_block(block_data + (y * bx + x) * 16, pixels) !=
+                texcodec::Status::Ok) {
+                return false;
+            }
+            for (u32 ty = 0; ty < 4; ++ty) {
+                for (u32 tx = 0; tx < 4; ++tx) {
+                    const texcodec::Rgba8 &c = pixels[ty][tx];
+                    u8 *dst = rgba_out + ((y * 4 + ty) * width + (x * 4 + tx)) * 4;
+                    dst[0] = c.r;
+                    dst[1] = c.g;
+                    dst[2] = c.b;
+                    dst[3] = c.a;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 f32 pixel_luma(const u8 *p)
@@ -558,6 +625,239 @@ void append_m8_cpu_checks(Verifier &v, const std::string &assets_root)
                               std::istreambuf_iterator<char>());
     ogz_trunc.resize(64);
     v.check(!load_ogz(ogz_trunc, ogz_complex), "m8: .ogz truncated gzip rejected");
+
+    // ---- 功能加固轮：视线格 PVS + 光照图集烘焙 CPU 断言 ----
+    {
+        CubeWorld wall(4);
+        for (i32 x = 2; x <= 6; ++x)
+            for (i32 z = 2; z <= 6; ++z) wall.set_cube(x, 2, z, CubeKind::Solid, 1);
+        for (i32 y = 0; y < 16; ++y)
+            for (i32 z = 0; z < 16; ++z) wall.set_cube(5, y, z, CubeKind::Solid, 1);
+        wall.set_cube(3, 5, 5, CubeKind::Water, 2);
+        wall.set_cube(3, 6, 6, CubeKind::Grass, 3);
+
+        Pvs vp;
+        const bool computed = vp.compute_from_world(wall, 4);
+        v.check(computed && vp.valid() && vp.stats().view_cells == 64 &&
+                    vp.stats().occluder_nodes <= 8 && vp.stats().dedup_saved > 0 &&
+                    vp.stats().hidden_entries < vp.stats().view_cells,
+                "pvs: view cells + merged occluders + dedup pool");
+        vp.set_view_cell({10.0f, 10.0f, 10.0f});
+        const bool behind = vp.is_occluded({{1.5f, 6.0f, 6.0f}, {2.5f, 7.0f, 7.0f}});
+        const bool same_side = vp.is_occluded({{9.5f, 6.0f, 6.0f}, {10.5f, 7.0f, 7.0f}});
+        v.check(behind && !same_side,
+                "pvs: conservative shaft hides cells behind wall but keeps near side");
+        v.check(!vp.material_occluded(CubeKind::Water,
+                                      {{9.5f, 6.0f, 6.0f}, {10.5f, 7.0f, 7.0f}}) &&
+                    vp.material_occluded(CubeKind::Water,
+                                         {{1.5f, 6.0f, 6.0f}, {2.5f, 7.0f, 7.0f}}),
+                "pvs: water/grass layer visibility follows solid occlusion");
+        u32 self_ok = 0;
+        for (u32 c = 0; c < vp.cell_count(); ++c) {
+            if (vp.is_visible(c, c)) ++self_ok;
+        }
+        v.check(self_ok == vp.cell_count() &&
+                    vp.visible_count(vp.cell_of(10, 10, 10)) < vp.cell_count(),
+                "pvs: reflexive visibility + wall reduces visible cell count");
+        CubeWorld open_world(4);
+        Pvs open_pvs;
+        open_pvs.compute_from_world(open_world, 4);
+        open_pvs.set_view_cell({8.0f, 8.0f, 8.0f});
+        v.check(open_pvs.valid() &&
+                    !open_pvs.is_occluded({{2.0f, 2.0f, 2.0f}, {3.0f, 3.0f, 3.0f}}) &&
+                    open_pvs.visible_count(0) == open_pvs.cell_count(),
+                "pvs: empty world has no false occlusion");
+
+        std::vector<CubeFace> faces;
+        wall.collect_faces(faces);
+        BakeParams bp;
+        bp.texels_per_unit = 1.0f;
+        bp.max_surface_size = 8;
+        bp.atlas_size = 256;
+        bp.color_variation = 0.06f;
+        std::vector<BakeLight> lights;
+        BakeLight sun;
+        sun.type = BakeLight::Type::Directional;
+        sun.dir = {0.4f, -0.9f, 0.2f};
+        sun.intensity = 1.2f;
+        lights.push_back(sun);
+        LightmapSet lm;
+        BakeStats bs;
+        const bool baked = bake_lightmaps(wall, lights, lm, bp, &bs);
+        v.check(baked && lm.valid() && lm.surfaces.size() == faces.size() &&
+                    lm.atlas_count() >= 1 && bs.surfaces == faces.size() &&
+                    bs.texels > 0,
+                "lightmap: full atlas bake with per-face surfaces");
+        bool uv_ok = true;
+        u32 lm_uv_nonzero = 0;
+        for (const SurfaceLightmap &s : lm.surfaces) {
+            if (s.uv_rect.x < 0 || s.uv_rect.y < 0 || s.uv_rect.z <= 0 ||
+                s.uv_rect.w <= 0 || s.uv_rect.x + s.uv_rect.z > 1.0001f ||
+                s.uv_rect.y + s.uv_rect.w > 1.0001f || s.atlas_id >= lm.atlas_count()) {
+                uv_ok = false;
+            }
+            if (s.uv_rect.z > 0 && s.uv_rect.w > 0) ++lm_uv_nonzero;
+        }
+        v.check(uv_ok && lm_uv_nonzero == lm.surfaces.size(),
+                "lightmap: packed UV rects within atlas bounds");
+        (void)lm.sample(0, 0.5f, 0.5f);
+
+        LightmappedCubeMesh lmesh;
+        const bool mesh_ok = build_lightmapped_cube_mesh(wall, lm, lmesh, 1.0f, &vp,
+                                                         {10.0f, 10.0f, 10.0f});
+        u32 nonzero_lmuv = 0;
+        for (const octa::world::CubeVertex &cv : lmesh.vertices) {
+            if (cv.lm_uv.x > 0 || cv.lm_uv.y > 0) ++nonzero_lmuv;
+        }
+        v.check(mesh_ok && lmesh.valid() && lmesh.culled_faces > 0 &&
+                    lmesh.total_faces == faces.size() && nonzero_lmuv > 0,
+                "lightmap+PVS: lightmapped mesh carries atlas UV and culls hidden faces");
+
+        // 阴影射线 / 天空反弹 / 点光衰减 对比
+        CubeWorld shade_world(4);
+        for (i32 x = 0; x < 8; ++x)
+            for (i32 z = 0; z < 8; ++z) shade_world.set_cube(x, 0, z, CubeKind::Solid, 1);
+        shade_world.set_cube(3, 3, 3, CubeKind::Solid, 1);
+        BakeParams sp;
+        sp.texels_per_unit = 2.0f;
+        sp.max_surface_size = 4;
+        sp.atlas_size = 128;
+        sp.color_variation = 0.0f;
+        sp.adaptive_aa = true;
+        std::vector<BakeLight> no_light;
+        LightmapSet lm_off, lm_on, lm_no_shadow, lm_no_bounce;
+        bake_lightmaps(shade_world, no_light, lm_off, sp);
+        bake_lightmaps(shade_world, lights, lm_on, sp);
+        BakeParams no_shadow = sp;
+        no_shadow.shadows = false;
+        bake_lightmaps(shade_world, lights, lm_no_shadow, no_shadow);
+        BakeParams no_bounce = sp;
+        no_bounce.bounce = 0.0f;
+        bake_lightmaps(shade_world, lights, lm_no_bounce, no_bounce);
+        auto mean_luma = [](const LightmapSet &s) -> f32 {
+            if (!s.valid()) return 0.0f;
+            f32 sum = 0.0f;
+            u32 n = 0;
+            for (u32 i = 0; i < s.surfaces.size(); ++i) {
+                const vec4 c = s.sample(i, 0.5f, 0.5f);
+                sum += (c.x + c.y + c.z) / 3.0f;
+                ++n;
+            }
+            return n ? sum / static_cast<f32>(n) : 0.0f;
+        };
+        const f32 l_off = mean_luma(lm_off);
+        const f32 l_on = mean_luma(lm_on);
+        const f32 l_nosh = mean_luma(lm_no_shadow);
+        const f32 l_nobounce = mean_luma(lm_no_bounce);
+        log(LogLevel::Info,
+            "[verify] lm shade metrics: off=%.4f on=%.4f no_shadow=%.4f no_bounce=%.4f",
+            l_off, l_on, l_nosh, l_nobounce);
+        v.check(l_on > l_off + 0.03f && l_nosh > l_on + 0.02f,
+                "lightmap: sun light brightens + shadow ray darkens occluded texels");
+        v.check(l_on > l_nobounce + 0.01f,
+                "lightmap: skylight/bounce raises open lumels");
+        BakeLight point;
+        point.type = BakeLight::Type::Point;
+        point.dir = {4.0f, 3.0f, 4.0f};
+        point.color = {1.0f, 0.4f, 0.2f};
+        point.intensity = 2.0f;
+        point.radius = 6.0f;
+        LightmapSet lm_point;
+        bake_lightmaps(shade_world, {point}, lm_point, sp);
+        const f32 l_point = mean_luma(lm_point);
+        v.check(l_point > l_off + 0.01f,
+                "lightmap: point light attenuation contributes to lumels");
+        BakeParams flat = sp;
+        flat.shadows = false;
+        flat.bounce = 0.0f;
+        flat.color_variation = 0.0f;
+        flat.lighterror = 255;
+        LightmapSet lm_flat;
+        bake_lightmaps(shade_world, no_light, lm_flat, flat);
+        v.check(lm_flat.valid() && lm_flat.stats.constant_faces > 0 &&
+                    lm_flat.stats.dedup > 0,
+                "lightmap: constant-face collapse + identical-block dedup");
+    }
+
+    // ---- 功能收口：动态遮挡 / 增量烘焙 / 方向图 / 多反弹 / ogz 直连图集 ----
+    {
+        CubeWorld open(4);
+        for (i32 x = 0; x < 8; ++x)
+            for (i32 z = 0; z < 8; ++z) open.set_cube(x, 0, z, CubeKind::Solid, 1);
+        Pvs dyn;
+        v.check(dyn.compute_from_world(open, 4), "pvs: dynamic occluder base world");
+        dyn.set_view_cell({4.0f, 10.0f, 4.0f});
+        const Aabb probe{{3.5f, 4.0f, 3.5f}, {4.5f, 5.0f, 4.5f}};
+        const bool before_occ = dyn.is_occluded(probe);
+        dyn.set_dynamic_occluders({{{0.0f, 6.0f, 0.0f}, {8.0f, 7.0f, 8.0f}}});
+        const bool after_occ = dyn.is_occluded(probe);
+        dyn.set_dynamic_occluders({});
+        const bool restored = !dyn.is_occluded(probe);
+        v.check(!before_occ && after_occ && restored,
+                "pvs: dynamic occluders hide faces without rebuild and restore");
+
+        CubeWorld wall(4);
+        for (i32 x = 2; x <= 6; ++x)
+            for (i32 z = 2; z <= 6; ++z) wall.set_cube(x, 2, z, CubeKind::Solid, 1);
+        for (i32 y = 0; y < 16; ++y)
+            for (i32 z = 0; z < 16; ++z) wall.set_cube(5, y, z, CubeKind::Solid, 1);
+        BakeLight sun;
+        sun.dir = {0.4f, -0.9f, 0.2f};
+        sun.intensity = 1.2f;
+        BakeParams p;
+        p.texels_per_unit = 1.0f;
+        p.max_surface_size = 4;
+        p.atlas_size = 128;
+        p.shadows = false;
+        p.bounce = 0.0f;
+        p.color_variation = 0.0f;
+        LightmapBaker baker;
+        const bool init_ok = baker.init(wall, {sun}, p);
+        const LightmapSet before = baker.lightmaps();
+        std::vector<u32> dirty_atlases;
+        const bool inc_ok = baker.rebuild_dirty({{{0.0f, 0.0f, 0.0f}, {3.0f, 16.0f, 16.0f}}},
+                                                {sun}, dirty_atlases);
+        const u32 dirty_faces = baker.last_dirty_faces();
+        const LightmapSet after = baker.lightmaps();
+        std::vector<CubeFace> wall_faces;
+        wall.collect_faces(wall_faces);
+        bool untouched_equal = true;
+        for (u32 i = 0; i < before.surfaces.size() && i < after.surfaces.size(); ++i) {
+            if (wall_faces[i].bounds().lo.x <= 3.0f) continue;  // 与脏区相交
+            const vec4 a = before.sample(i, 0.5f, 0.5f);
+            const vec4 b = after.sample(i, 0.5f, 0.5f);
+            if (std::fabs(a.x - b.x) > 1.0f / 255.0f ||
+                std::fabs(a.y - b.y) > 1.0f / 255.0f ||
+                std::fabs(a.z - b.z) > 1.0f / 255.0f) {
+                untouched_equal = false;
+                break;
+            }
+        }
+        v.check(init_ok && inc_ok && dirty_faces > 0 &&
+                    dirty_faces < before.surfaces.size() && untouched_equal &&
+                    !dirty_atlases.empty(),
+                "lightmap: incremental dirty-region rebake preserves untouched faces");
+
+        BakeParams dp = p;
+        dp.direction_maps = true;
+        dp.bounce_passes = 2;
+        LightmapSet dir_lm;
+        const bool dir_ok = bake_lightmaps(wall, {sun}, dir_lm, dp);
+        const vec4 dir_sample = dir_lm.sample_direction(0, 0.5f, 0.5f);
+        v.check(dir_ok && dir_lm.direction_atlases.size() == dir_lm.atlases.size() &&
+                    dir_lm.stats.bounce_passes == 2 && dir_lm.stats.bounce_texels > 0 &&
+                    dir_sample.w > 0.0f,
+                "lightmap: direction maps + multi-pass bounce radiosity");
+
+        const std::string ogz_dir = "E:/Agrt-web/extract-2p5d/sauerbraten/packages/base/";
+        OgzMap ogz_lm_map;
+        LightmapSet ogz_lm;
+        const bool ogz_lm_ok = load_ogz_file(ogz_dir + "complex.ogz", ogz_lm_map) &&
+                               build_ogz_lightmap_set(ogz_lm_map, ogz_lm);
+        v.check(ogz_lm_ok && ogz_lm.direct_uv && ogz_lm.atlas_count() == 4 &&
+                    ogz_lm.valid() && ogz_lm.atlases[0].channels == 4,
+                "lightmap: .ogz built-in lightmaps -> direct-UV LightmapSet");
+    }
 }
 
 void append_m8_gpu_checks(Verifier &v, rhi::Device &device, const LegacyScene &scene,
@@ -682,6 +982,10 @@ void append_m8_gpu_checks(Verifier &v, rhi::Device &device, const LegacyScene &s
         for (i32 x = 2; x <= 6; ++x) {
             for (i32 z = 2; z <= 6; ++z) cw.set_cube(x, 2, z, CubeKind::Solid, 1);
         }
+        // 全高竖直墙体：为视线格 PVS 提供真实遮挡结构
+        for (i32 y = 0; y < 16; ++y) {
+            for (i32 z = 0; z < 16; ++z) cw.set_cube(5, y, z, CubeKind::Solid, 1);
+        }
         cw.set_cube(4, 4, 4, CubeKind::Water, 2);
         cw.set_cube(6, 4, 4, CubeKind::Grass, 3);
         cw.set_cube(1, 1, 1, CubeKind::Sky, 4);
@@ -722,6 +1026,244 @@ void append_m8_gpu_checks(Verifier &v, rhi::Device &device, const LegacyScene &s
         if (q != kInvalidHandle) device.destroy_occlusion_query(q);
         if (lm_tex != kInvalidHandle) device.destroy_texture(lm_tex);
         if (lm_tex != kInvalidHandle) device.bind_texture(1, kInvalidHandle);
+        destroy_mesh_pipelines(device, pipes);
+    }
+
+    // ---- 功能加固轮：图集 lightmap + 视线格 PVS 真实渲染验证 ----
+    {
+        MeshMaterialPipelines pipes;
+        v.check(create_mesh_pipelines(device, pipes) &&
+                    pipes.cube_lit_lm != kInvalidHandle,
+                "pvs/lm: cube_lit_lm atlas pipeline created");
+        CubeWorld wall(4);
+        for (i32 x = 2; x <= 6; ++x)
+            for (i32 z = 2; z <= 6; ++z) wall.set_cube(x, 2, z, CubeKind::Solid, 1);
+        for (i32 y = 0; y < 16; ++y)
+            for (i32 z = 0; z < 16; ++z) wall.set_cube(5, y, z, CubeKind::Solid, 1);
+        Pvs vp;
+        vp.compute_from_world(wall, 4);
+        BakeParams bp;
+        bp.texels_per_unit = 1.0f;
+        bp.max_surface_size = 8;
+        bp.atlas_size = 256;
+        bp.color_variation = 0.06f;
+        BakeLight sun;
+        sun.type = BakeLight::Type::Directional;
+        sun.dir = {0.4f, -0.9f, 0.2f};
+        sun.intensity = 1.2f;
+        std::vector<BakeLight> lights{sun};
+        LightmapSet lm, lm_nosh, lm_nobounce;
+        bake_lightmaps(wall, lights, lm, bp);
+        BakeParams bp_nosh = bp;
+        bp_nosh.shadows = false;
+        bake_lightmaps(wall, lights, lm_nosh, bp_nosh);
+        BakeParams bp_nobounce = bp;
+        bp_nobounce.bounce = 0.0f;
+        bp_nobounce.skylight = {0, 0, 0};
+        bake_lightmaps(wall, lights, lm_nobounce, bp_nobounce);
+
+        auto upload_atlases = [&](const LightmapSet &s,
+                                  std::vector<rhi::TextureHandle> &out) {
+            for (const rhi::TextureHandle h : out) device.destroy_texture(h);
+            out.clear();
+            for (const LightmapData &a : s.atlases) {
+                rhi::TextureDesc td;
+                td.width = a.width;
+                td.height = a.height;
+                td.format = rhi::TextureFormat::RGBA8;
+                td.wrap_u = rhi::TextureWrap::ClampToEdge;
+                td.wrap_v = rhi::TextureWrap::ClampToEdge;
+                td.data = a.pixels.data();
+                out.push_back(device.create_texture(td));
+            }
+        };
+        std::vector<rhi::TextureHandle> tex_lm, tex_nosh, tex_nobounce;
+        upload_atlases(lm, tex_lm);
+        v.check(lm.valid() && tex_lm.size() == lm.atlas_count() &&
+                    std::all_of(tex_lm.begin(), tex_lm.end(),
+                                [](rhi::TextureHandle h) { return h != kInvalidHandle; }),
+                "pvs/lm: atlas textures uploaded");
+
+        const mat4 cam = mat4::perspective(radians(60.0f),
+                                           static_cast<f32>(win_w) / static_cast<f32>(win_h),
+                                           0.1f, 100.0f) *
+                         mat4::look_at({10.5f, 8.0f, 14.0f}, {6.0f, 4.0f, 6.0f},
+                                       {0.0f, 1.0f, 0.0f});
+        auto render_lm = [&](const LightmapSet &s,
+                             const std::vector<rhi::TextureHandle> &texs,
+                             const vec3 &eye, bool cull, CubeRenderStats *st) -> bool {
+            CubeRenderDesc d;
+            d.lightmaps = &s;
+            d.lightmap_textures = &texs;
+            d.pvs = &vp;
+            d.eye = eye;
+            d.cull_by_pvs = cull;
+            device.clear(0.0f, 0.0f, 0.0f, 1.0f);
+            return render_cube_world(device, wall, cam, pipes, d, st);
+        };
+        std::vector<u8> px_lm(static_cast<std::size_t>(win_w) * win_h * 4, 0);
+        auto grab = [&](std::vector<u8> &buf) {
+            return device.read_pixels(0, 0, win_w, win_h, buf.data(),
+                                      static_cast<u32>(buf.size()));
+        };
+        auto mean_diff = [&](const std::vector<u8> &a, const std::vector<u8> &b) -> f32 {
+            f32 sum = 0.0f;
+            for (std::size_t i = 0; i < a.size(); i += 4) {
+                sum += std::fabs(static_cast<f32>(a[i]) - static_cast<f32>(b[i])) +
+                       std::fabs(static_cast<f32>(a[i + 1]) - static_cast<f32>(b[i + 1])) +
+                       std::fabs(static_cast<f32>(a[i + 2]) - static_cast<f32>(b[i + 2]));
+            }
+            return sum / static_cast<f32>(a.size() / 4 * 3);
+        };
+        CubeRenderStats st_culled;
+        const bool lm_ok = render_lm(lm, tex_lm, {10.0f, 10.0f, 10.0f}, true, &st_culled);
+        const bool read_lm = grab(px_lm);
+        v.check(lm_ok && read_lm && st_culled.triangles > 0 &&
+                    st_culled.draw_calls >= 1 && st_culled.culled_by_pvs > 0,
+                "pvs/lm: atlas render + real PVS face culling");
+        CubeRenderStats st_full;
+        const bool full_ok = render_lm(lm, tex_lm, {10.0f, 10.0f, 10.0f}, false, &st_full);
+        v.check(full_ok && st_full.triangles > st_culled.triangles &&
+                    st_full.culled_by_pvs == 0,
+                "pvs/lm: PVS culling reduces rendered triangles");
+        // 旧假 UV 路径对比
+        CubeRenderStats st_legacy;
+        device.clear(0.0f, 0.0f, 0.0f, 1.0f);
+        const bool legacy_ok = render_cube_world(device, wall, cam, pipes,
+                                                 lm.atlases[0].pixels.empty()
+                                                     ? kInvalidHandle : tex_lm[0],
+                                                 nullptr, kInvalidHandle, &st_legacy);
+        std::vector<u8> px_legacy(px_lm.size(), 0);
+        const bool read_legacy = grab(px_legacy);
+        v.check(legacy_ok && read_legacy && mean_diff(px_lm, px_legacy) > 1.0f,
+                "pvs/lm: real atlas UV differs from legacy fake UV sampling");
+        // 阴影开/关与天空反弹开/关像素差
+        upload_atlases(lm_nosh, tex_nosh);
+        CubeRenderStats st_nosh;
+        render_lm(lm_nosh, tex_nosh, {10.0f, 10.0f, 10.0f}, true, &st_nosh);
+        std::vector<u8> px_nosh(px_lm.size(), 0);
+        grab(px_nosh);
+        const f32 diff_shadow = mean_diff(px_lm, px_nosh);
+        v.check(diff_shadow > 0.5f, "pvs/lm: shadow bake changes rendered pixels");
+        upload_atlases(lm_nobounce, tex_nobounce);
+        CubeRenderStats st_nobounce;
+        render_lm(lm_nobounce, tex_nobounce, {10.0f, 10.0f, 10.0f}, true, &st_nobounce);
+        std::vector<u8> px_nobounce(px_lm.size(), 0);
+        grab(px_nobounce);
+        const f32 diff_bounce = mean_diff(px_lm, px_nobounce);
+        v.check(diff_bounce > 0.5f, "pvs/lm: skylight bounce changes rendered pixels");
+        log(LogLevel::Info,
+            "[verify] pvs/lm metrics: lm_ok=%d read_lm=%d draws=%u face_culled=%u "
+            "full_tris=%u culled_tris=%u legacy_diff=%.2f shadow_diff=%.2f bounce_diff=%.2f atlases=%u",
+            lm_ok ? 1 : 0, read_lm ? 1 : 0, st_culled.draw_calls,
+            st_culled.culled_by_pvs, st_full.triangles, st_culled.triangles,
+            mean_diff(px_lm, px_legacy), diff_shadow, diff_bounce, lm.atlas_count());
+        for (rhi::TextureHandle h : tex_lm) device.destroy_texture(h);
+        for (rhi::TextureHandle h : tex_nosh) device.destroy_texture(h);
+        for (rhi::TextureHandle h : tex_nobounce) device.destroy_texture(h);
+        device.bind_texture(1, kInvalidHandle);
+        destroy_mesh_pipelines(device, pipes);
+    }
+
+    // ---- 功能收口：方向图着色 / 渐进遮挡调度 GPU 查询 ----
+    {
+        using namespace octa::world;
+        MeshMaterialPipelines pipes;
+        const bool pipes_ok = create_mesh_pipelines(device, pipes);
+        CubeWorld wall(4);
+        for (i32 x = 2; x <= 6; ++x)
+            for (i32 z = 2; z <= 6; ++z) wall.set_cube(x, 2, z, CubeKind::Solid, 1);
+        for (i32 y = 0; y < 16; ++y)
+            for (i32 z = 0; z < 16; ++z) wall.set_cube(5, y, z, CubeKind::Solid, 1);
+        Pvs vp;
+        vp.compute_from_world(wall, 4);
+        BakeParams bp;
+        bp.texels_per_unit = 1.0f;
+        bp.max_surface_size = 8;
+        bp.atlas_size = 128;
+        bp.shadows = false;
+        bp.bounce_passes = 1;
+        bp.direction_maps = true;
+        bp.color_variation = 0.06f;
+        BakeLight sun;
+        sun.dir = {0.4f, -0.9f, 0.2f};
+        sun.intensity = 1.2f;
+        LightmapSet lm;
+        const bool baked = bake_lightmaps(wall, {sun}, lm, bp);
+        std::vector<rhi::TextureHandle> lm_tex, dir_tex;
+        auto upload = [&](const std::vector<LightmapData> &src,
+                          std::vector<rhi::TextureHandle> &dst) {
+            for (rhi::TextureHandle h : dst) device.destroy_texture(h);
+            dst.clear();
+            for (const LightmapData &a : src) {
+                rhi::TextureDesc td;
+                td.width = a.width; td.height = a.height;
+                td.format = rhi::TextureFormat::RGBA8;
+                td.wrap_u = rhi::TextureWrap::ClampToEdge;
+                td.wrap_v = rhi::TextureWrap::ClampToEdge;
+                td.data = a.pixels.data();
+                dst.push_back(device.create_texture(td));
+            }
+        };
+        upload(lm.atlases, lm_tex);
+        upload(lm.direction_atlases, dir_tex);
+        const mat4 cam = mat4::perspective(radians(60.0f),
+                                           static_cast<f32>(win_w) / static_cast<f32>(win_h),
+                                           0.1f, 100.0f) *
+                         mat4::look_at({10.5f, 8.0f, 14.0f}, {6.0f, 4.0f, 6.0f},
+                                       {0.0f, 1.0f, 0.0f});
+        auto render_dir = [&](bool with_dir, std::vector<u8> &buf) -> bool {
+            CubeRenderDesc d;
+            d.lightmaps = &lm;
+            d.lightmap_textures = &lm_tex;
+            if (with_dir) d.direction_textures = &dir_tex;
+            d.pvs = &vp;
+            d.eye = {10.0f, 10.0f, 10.0f};
+            device.clear(0.0f, 0.0f, 0.0f, 1.0f);
+            return render_cube_world(device, wall, cam, pipes, d, nullptr) &&
+                   device.read_pixels(0, 0, win_w, win_h, buf.data(),
+                                      static_cast<u32>(buf.size()));
+        };
+        std::vector<u8> px_on(static_cast<std::size_t>(win_w) * win_h * 4, 0);
+        std::vector<u8> px_off(px_on.size(), 0);
+        const bool dir_render_ok = pipes_ok && baked &&
+                                   !lm.direction_atlases.empty() &&
+                                   render_dir(true, px_on) && render_dir(false, px_off);
+        f32 dir_diff = 0.0f;
+        for (std::size_t i = 0; i < px_on.size(); i += 4) {
+            dir_diff += std::fabs(static_cast<f32>(px_on[i]) - static_cast<f32>(px_off[i]));
+        }
+        dir_diff /= static_cast<f32>(px_on.size() / 4);
+        v.check(dir_render_ok && dir_diff > 0.5f,
+                "pvs/lm: direction map shading changes rendered pixels");
+
+        VisibilityScheduler sched;
+        const bool sched_ok = sched.init(device, 16, 4, 2);
+        u32 total_issued = 0, total_culled = 0, total_skipped = 0;
+        for (u32 f = 0; f < 4 && sched_ok; ++f) {
+            sched.begin_frame(&vp, {10.0f, 10.0f, 10.0f});
+            sched.poll(device);
+            for (u32 i = 0; i < 6; ++i) {
+                const Aabb box{{static_cast<f32>(i), 2.0f, 2.0f},
+                               {static_cast<f32>(i + 1), 3.0f, 3.0f}};
+                if (sched.should_render(i, box) && sched.begin_query(i, device)) {
+                    sched.end_query(i, device);
+                }
+            }
+            total_issued += sched.stats().query_issued;
+            total_culled += sched.stats().pvs_culled;
+            total_skipped += sched.stats().skipped_frames;
+        }
+        log(LogLevel::Info,
+            "[verify] visibility scheduler: issued=%u pvs_culled=%u skipped=%u",
+            total_issued, total_culled, total_skipped);
+        v.check(sched_ok && total_issued > 0 && (total_culled > 0 || total_skipped > 0),
+                "pvs/lm: progressive visibility scheduler (PVS + frame-skip GPU queries)");
+        sched.shutdown(device);
+        for (rhi::TextureHandle h : lm_tex) device.destroy_texture(h);
+        for (rhi::TextureHandle h : dir_tex) device.destroy_texture(h);
+        device.bind_texture(1, kInvalidHandle);
+        device.bind_texture(2, kInvalidHandle);
         destroy_mesh_pipelines(device, pipes);
     }
 }
@@ -1923,6 +2465,252 @@ void main() {}
         v.check(!ui_renderer.initialized(), "m9: UI renderer shutdown releases resources");
     }
 
+    // ---- 8) 实例组渲染闭环：build_instance_batches + forward/deferred instanced ----
+    {
+        scene::Scene scene(reg);
+        const scene::EntityId gid = scene.create_entity("inst");
+        auto *grp = scene.get_instance_group(gid);
+        grp->mesh_name = "cube";
+        grp->transforms.push_back(mat4::translate({-1.5f, 0.0f, 0.0f}));
+        grp->transforms.push_back(mat4::translate({1.5f, 0.0f, 0.0f}));
+        auto *mr = scene.get_mesh_renderer(gid);
+        for (const auto &sub : cube_mesh->cpu.submeshes) {
+            mr->slot_overrides[sub.vslot_name] = "m9_panel";
+        }
+        // 空实例组实体：构建批时被跳过
+        const scene::EntityId eid = scene.create_entity("empty_inst");
+        scene.get_instance_group(eid)->mesh_name = "cube";
+
+        std::vector<scene::InstanceBatch> batches;
+        const bool built = scene.build_instance_batches(batches);
+        bool batch_ok = built && batches.size() == cube_mesh->cpu.submeshes.size();
+        for (const auto &b : batches) {
+            batch_ok = batch_ok && b.instances.size() == 2 && b.pipeline_kind == "solid" &&
+                       b.material_name == "m9_panel" && b.entity == gid;
+        }
+        v.check(batch_ok,
+                "m13: build_instance_batches segments by submesh, copies transforms, skips empty");
+
+        const mat4 proj = mat4::perspective(radians(55.0f), 1.0f, 0.1f, 50.0f);
+        const mat4 view = mat4::look_at({0.0f, 0.0f, 5.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+        const mat4 vp = proj * view;
+
+        MeshMaterialPipelines mp;
+        const bool pipes_ok = create_mesh_pipelines(device, mp);
+        rhi::FramebufferDesc fd{};
+        fd.width = 64;
+        fd.height = 64;
+        fd.color_format = rhi::TextureFormat::RGBA8;
+        fd.depth = true;
+        const rhi::FramebufferHandle fbo = device.create_framebuffer(fd);
+        bool fwd_read = false;
+        u32 fwd_batches = 0, fwd_instances = 0;
+        std::vector<u8> fpx(64 * 64 * 4, 0);
+        if (pipes_ok && fbo != kInvalidHandle) {
+            device.bind_framebuffer(fbo);
+            device.set_viewport(0, 0, 64, 64);
+            device.clear(0.0f, 0.0f, 0.0f, 1.0f);
+            InstanceBatchStats st;
+            const bool okr =
+                render_instance_batches(device, scene, batches, vp, mp, &st);
+            fwd_batches = st.batches;
+            fwd_instances = st.instances;
+            fwd_read = okr && device.read_pixels(0, 0, 64, 64, fpx.data(),
+                                                 static_cast<u32>(fpx.size()));
+            device.bind_framebuffer(kInvalidHandle);
+        }
+        // 左右半屏分别覆盖（两个实例分列两侧）
+        const u8 black[3] = {0, 0, 0};
+        u32 left_px = 0, right_px = 0;
+        for (u32 y = 0; y < 64; ++y) {
+            for (u32 x = 0; x < 64; ++x) {
+                const u8 *p = &fpx[(y * 64 + x) * 4];
+                const bool lit = p[0] != black[0] || p[1] != black[1] || p[2] != black[2];
+                if (lit) (x < 32 ? left_px : right_px) += 1;
+            }
+        }
+        log(LogLevel::Info,
+            "[verify] m13 instanced forward: batches=%u instances=%u left=%u right=%u",
+            fwd_batches, fwd_instances, left_px, right_px);
+        v.check(fwd_read && fwd_batches == batches.size() &&
+                    fwd_instances == fwd_batches * 2 && left_px > 20 && right_px > 20,
+                "m13: forward render_instance_batches draws both instances");
+
+        // deferred G-buffer 实例覆盖
+        DeferredRenderer dr;
+        const bool dinit = dr.init(device, 64, 64, 64);
+        bool gbuf_read = false;
+        std::vector<u8> gpx(64 * 64 * 4, 0);
+        if (dinit) {
+            world::Frustum fr;
+            fr.set_from_view_proj(vp);
+            DeferredConfig dcfg;
+            dcfg.shadows = false;
+            DeferredStats dst;
+            const bool okg = dr.render_gbuffer(device, scene, fr, {0.0f, 0.0f, 5.0f}, view, proj,
+                                               dcfg, &dst, &batches);
+            device.bind_framebuffer(dr.gbuffer_framebuffer());
+            gbuf_read = okg && device.read_pixels(0, 0, 64, 64, gpx.data(),
+                                                  static_cast<u32>(gpx.size()));
+            device.bind_framebuffer(kInvalidHandle);
+            dr.shutdown(device);
+        } else {
+            dr.shutdown(device);
+        }
+        // clear 色 (0.05,0.08,0.11) -> (13,20,28)，与实例 albedo（≈217）区分
+        u32 gleft = 0, gright = 0;
+        for (u32 y = 0; y < 64; ++y) {
+            for (u32 x = 0; x < 64; ++x) {
+                const u8 *p = &gpx[(y * 64 + x) * 4];
+                const bool lit = std::abs(static_cast<int>(p[0]) - 13) > 10 ||
+                                 std::abs(static_cast<int>(p[1]) - 20) > 10 ||
+                                 std::abs(static_cast<int>(p[2]) - 28) > 10;
+                if (lit) (x < 32 ? gleft : gright) += 1;
+            }
+        }
+        log(LogLevel::Info, "[verify] m13 instanced gbuffer: left=%u right=%u", gleft, gright);
+        v.check(gbuf_read && gleft > 20 && gright > 20,
+                "m13: deferred render_gbuffer draws instanced batches");
+
+        // 剔除去 + 逐实例属性 + 分块 + 实例法线贴图
+        {
+            scene::Scene cull_scene(reg);
+            const scene::EntityId cid = cull_scene.create_entity("inst_cull");
+            auto *cgrp = cull_scene.get_instance_group(cid);
+            cgrp->mesh_name = "cube";
+            cgrp->transforms = {mat4::translate({-1.5f, 0.0f, 0.0f}),
+                                mat4::translate({1.5f, 0.0f, 0.0f})};
+            cgrp->tints = {{1.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}};
+            cgrp->emissives = {1.0f, 2.0f};
+            auto *cmr = cull_scene.get_mesh_renderer(cid);
+            for (const auto &sub : cube_mesh->cpu.submeshes) {
+                cmr->slot_overrides[sub.vslot_name] = "m9_panel";
+            }
+
+            // 逐实例属性
+            std::vector<scene::InstanceBatch> ib;
+            bool attr_ok = cull_scene.build_instance_batches(ib) &&
+                           ib.size() == cube_mesh->cpu.submeshes.size();
+            for (const auto &b : ib) {
+                attr_ok = attr_ok && b.instances.size() == 2 &&
+                          b.instances[0].tint.x == 1.0f && b.instances[0].tint.y == 0.0f &&
+                          b.instances[0].emissive == 1.0f && b.instances[1].tint.y == 1.0f &&
+                          b.instances[1].emissive == 2.0f;
+            }
+            v.check(attr_ok, "m13: build_instance_batches carries per-instance tint/emissive");
+
+            // 视锥剔除（相机背向实例）
+            world::Frustum away;
+            away.set_from_view_proj(
+                mat4::perspective(radians(55.0f), 1.0f, 0.1f, 50.0f) *
+                mat4::look_at({0.0f, 0.0f, 5.0f}, {0.0f, 0.0f, 20.0f}, {0.0f, 1.0f, 0.0f}));
+            scene::InstanceBatchCull cull;
+            cull.frustum = &away;
+            std::vector<scene::InstanceBatch> cb;
+            const bool frustum_ok = !cull_scene.build_instance_batches(cb, &cull) && cb.empty();
+
+            // 距离剔除
+            cull.frustum = nullptr;
+            cull.eye = {0.0f, 0.0f, 5.0f};
+            cull.max_distance = 4.0f;
+            const bool dist_none = !cull_scene.build_instance_batches(cb, &cull) && cb.empty();
+            cull.max_distance = 6.0f;
+            const bool dist_keep = cull_scene.build_instance_batches(cb, &cull) &&
+                                   cb.size() == ib.size() && cb[0].instances.size() == 2;
+            v.check(frustum_ok && dist_none && dist_keep,
+                    "m13: build_instance_batches culls by frustum and max distance");
+
+            // 逐实例 tint GPU 生效：左红右绿
+            bool tint_read = false;
+            std::vector<u8> tpx(64 * 64 * 4, 0);
+            if (pipes_ok && fbo != kInvalidHandle) {
+                device.bind_framebuffer(fbo);
+                device.set_viewport(0, 0, 64, 64);
+                device.clear(0.0f, 0.0f, 0.0f, 1.0f);
+                render_instance_batches(device, cull_scene, ib, vp, mp);
+                tint_read = device.read_pixels(0, 0, 64, 64, tpx.data(),
+                                               static_cast<u32>(tpx.size()));
+                device.bind_framebuffer(kInvalidHandle);
+            }
+            u32 red_dom = 0, green_dom = 0;
+            for (u32 y = 0; y < 64; ++y) {
+                for (u32 x = 0; x < 64; ++x) {
+                    const u8 *p = &tpx[(y * 64 + x) * 4];
+                    if (p[0] > 20 && p[0] > p[1] + 20 && p[0] > p[2] + 20) red_dom += 1;
+                    if (p[1] > 20 && p[1] > p[0] + 20 && p[1] > p[2] + 20) green_dom += 1;
+                }
+            }
+            log(LogLevel::Info, "[verify] m13 per-instance tint: red_px=%u green_px=%u", red_dom,
+                green_dom);
+            v.check(tint_read && red_dom > 20 && green_dom > 20,
+                    "m13: per-instance tint applied in instanced draw");
+
+            // 分块：5000 实例 → 2 batch × 2 chunk
+            scene::Scene big(reg);
+            const scene::EntityId bid = big.create_entity("big");
+            auto *bgrp = big.get_instance_group(bid);
+            bgrp->mesh_name = "cube";
+            bgrp->transforms.resize(5000);
+            for (u32 i = 0; i < 5000; ++i) {
+                bgrp->transforms[i] = mat4::translate(
+                    {static_cast<f32>(static_cast<int>(i) % 100 - 50) * 0.06f,
+                     static_cast<f32>(static_cast<int>(i) / 100 - 25) * 0.06f, 0.0f});
+            }
+            auto *bmr = big.get_mesh_renderer(bid);
+            for (const auto &sub : cube_mesh->cpu.submeshes) {
+                bmr->slot_overrides[sub.vslot_name] = "m9_panel";
+            }
+            std::vector<scene::InstanceBatch> bb;
+            const bool big_built = big.build_instance_batches(bb) && bb.size() == 2 &&
+                                   bb[0].instances.size() == 5000;
+            InstanceBatchStats bst;
+            bool big_read = false;
+            if (pipes_ok && fbo != kInvalidHandle) {
+                device.bind_framebuffer(fbo);
+                device.set_viewport(0, 0, 64, 64);
+                device.clear(0.0f, 0.0f, 0.0f, 1.0f);
+                const bool rok = render_instance_batches(device, big, bb, vp, mp, &bst);
+                big_read = rok && bst.batches == 2 && bst.instances == 10000 &&
+                           bst.draw_calls == 4;
+                device.bind_framebuffer(kInvalidHandle);
+            }
+            log(LogLevel::Info, "[verify] m13 instanced chunked: batches=%u instances=%u draws=%u",
+                bst.batches, bst.instances, bst.draw_calls);
+            v.check(big_built && big_read,
+                    "m13: >4096 instances chunk into multiple instanced draws");
+
+            // deferred 实例法线贴图
+            scene::Scene nmap_scene(reg);
+            const scene::EntityId nid = nmap_scene.create_entity("inst_nmap");
+            auto *ngrp = nmap_scene.get_instance_group(nid);
+            ngrp->mesh_name = "cube";
+            ngrp->transforms = {mat4::translate({0.0f, 0.0f, 0.0f})};
+            auto *nmr = nmap_scene.get_mesh_renderer(nid);
+            for (const auto &sub : cube_mesh->cpu.submeshes) {
+                nmr->slot_overrides[sub.vslot_name] = "m9_nmap";
+            }
+            std::vector<scene::InstanceBatch> nb;
+            const bool nmap_built = nmap_scene.build_instance_batches(nb) && !nb.empty();
+            DeferredRenderer dr2;
+            bool nmap_ok = false;
+            if (nmap_built && dr2.init(device, 64, 64, 64)) {
+                world::Frustum fr2;
+                fr2.set_from_view_proj(vp);
+                DeferredConfig dc2;
+                dc2.shadows = false;
+                DeferredStats ds2;
+                const bool rok = dr2.render_gbuffer(device, nmap_scene, fr2, {0.0f, 0.0f, 5.0f},
+                                                    view, proj, dc2, &ds2, &nb);
+                nmap_ok = rok && ds2.normal_mapped >= 1;
+            }
+            dr2.shutdown(device);
+            v.check(nmap_ok, "m13: deferred instanced G-buffer with normal map");
+        }
+
+        if (fbo != kInvalidHandle) device.destroy_framebuffer(fbo);
+        destroy_mesh_pipelines(device, mp);
+    }
+
     // ---- 7) Engine 命令：图形未初始化时 scene/entity/editor/prefab 被明确拒绝 ----
     {
         app::Engine engine;
@@ -2194,6 +2982,60 @@ bool run_verify_engine(const std::string &assets_root)
                      std::ifstream(cfg_path).good(),
                  "command config.write writes cfg file") && ok;
     ok = c.check(engine.load_cfg(cfg_path), "config.reload/exec_cfg reads written cfg") && ok;
+
+    // ---- cube 世界 + PVS + 光照图集 + 渐进遮挡 + 延迟 cube 绑定主链 ----
+    {
+        world::CubeWorld cw(4);
+        for (i32 x = 1; x <= 6; ++x)
+            for (i32 z = 1; z <= 6; ++z) cw.set_cube(x, 1, z, world::CubeKind::Solid, 1);
+        for (i32 y = 0; y < 12; ++y)
+            for (i32 z = 0; z < 12; ++z) cw.set_cube(4, y, z, world::CubeKind::Solid, 1);
+        world::BakeLight sun;
+        sun.dir = {0.4f, -0.9f, 0.2f};
+        sun.intensity = 1.2f;
+        const bool set_ok = engine.set_cube_world(cw, {sun});
+        ok = c.check(set_ok && engine.has_cube_world() &&
+                         engine.cube_pvs().valid() && engine.visibility().initialized(),
+                     "engine C++ cube world + PVS + visibility scheduler") && ok;
+        ok = c.check(engine.config().set_float("render.cube_bounce_passes", 1) &&
+                         engine.bake_world_lightmaps() &&
+                         engine.cube_lightmaps().valid() &&
+                         engine.cube_lightmaps().stats.bounce_passes == 1,
+                     "engine bake_world_lightmaps with bounce passes") && ok;
+        ok = c.check(engine.exec_command("world.pvs", out) && out == "pvs recomputed",
+                     "command world.pvs") && ok;
+        ok = c.check(engine.exec_command("world.bake", out) && out == "world lightmaps baked",
+                     "command world.bake") && ok;
+        ok = c.check(engine.exec_command("world.dirty 0 0 0 3 12 12", out) &&
+                         out == "dirty lightmaps rebuilt",
+                     "command world.dirty incremental rebake") && ok;
+        engine.config().set_float("camera.eye.x", 12.0);
+        engine.config().set_float("camera.eye.y", 9.0);
+        engine.config().set_float("camera.eye.z", 14.0);
+        engine.config().set_float("camera.target.x", 5.0);
+        engine.config().set_float("camera.target.y", 2.0);
+        engine.config().set_float("camera.target.z", 5.0);
+        const bool frame_ok = engine.run_frame(0.0f, nullptr, 256, 256);
+        std::vector<u8> px(static_cast<std::size_t>(256) * 256 * 4, 0);
+        const bool read_ok = engine.device().read_pixels(0, 0, 256, 256, px.data(),
+                                                         static_cast<u32>(px.size()));
+        u32 non_black = 0;
+        for (std::size_t i = 0; i < px.size(); i += 4) {
+            if (px[i] > 8 || px[i + 1] > 8 || px[i + 2] > 8) ++non_black;
+        }
+        log(LogLevel::Info, "[engine-check] cube frame: ok=%d draws=%u pvs_culled=%u non_black=%u",
+            frame_ok ? 1 : 0, engine.last_cube_stats().draw_calls,
+            engine.last_cube_stats().culled_by_pvs, non_black);
+        ok = c.check(frame_ok && read_ok && non_black > 200 &&
+                         engine.last_cube_stats().draw_calls > 0,
+                     "engine cube world forward render (PVS + lightmap + visibility)") && ok;
+        ok = c.check(engine.config().set_float("render.deferred", 1) &&
+                         engine.run_frame(0.016f, nullptr, 256, 256) &&
+                         engine.last_deferred_stats().geometry_draws > 0,
+                     "engine cube world deferred render (G-buffer + shadow)") && ok;
+        engine.config().set_float("render.deferred", 0);
+        engine.set_dynamic_occluders({});
+    }
 
     engine.shutdown();
     ok = c.check(!engine.graphics_ready(), "engine shutdown releases graphics resources") && ok;
@@ -2512,6 +3354,340 @@ bool run_verify(const script::SceneConfig &config, script::SceneRuntime *runtime
         if (fb != kInvalidHandle) device->destroy_framebuffer(fb);
     }
 
+    // ---- 3b) RHI 混合模式（Alpha/Additive/Premultiplied/Multiply 像素回读） ----
+    {
+        rhi::FramebufferDesc fb_desc{};
+        fb_desc.width = 16;
+        fb_desc.height = 16;
+        fb_desc.color_format = rhi::TextureFormat::RGBA8;
+        fb_desc.depth = false;
+        rhi::FramebufferHandle fb = device->create_framebuffer(fb_desc);
+        const f32 quad[8] = {-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f};
+        rhi::BufferDesc vb_desc{rhi::BufferType::Vertex, rhi::BufferUsage::Static,
+                                static_cast<u32>(sizeof(quad))};
+        rhi::BufferHandle vbo = device->create_buffer(vb_desc, quad);
+        auto make_blend_pipeline = [&](rhi::BlendMode mode) -> rhi::PipelineHandle {
+            rhi::ShaderDesc vsd{};
+            vsd.stage = rhi::ShaderStage::Vertex;
+            vsd.source = kTestSolidVertexShader;
+            rhi::ShaderDesc fsd{};
+            fsd.stage = rhi::ShaderStage::Fragment;
+            fsd.source = kTestSolidFragmentShader;
+            const rhi::ShaderHandle vs = device->create_shader(vsd);
+            const rhi::ShaderHandle fs = device->create_shader(fsd);
+            const rhi::VertexAttribute attrs[1] = {{0, 2, 0, rhi::VertexAttribType::Float, 0}};
+            rhi::PipelineDesc pd{};
+            pd.vertex_shader = vs;
+            pd.fragment_shader = fs;
+            pd.attributes = attrs;
+            pd.attribute_count = 1;
+            pd.stride_bytes = 8;
+            pd.depth_test = false;
+            pd.depth_write = false;
+            pd.cull_back = false;
+            pd.blend = true;
+            pd.blend_mode = mode;
+            const rhi::PipelineHandle pipe =
+                (vs != kInvalidHandle && fs != kInvalidHandle) ? device->create_pipeline(pd)
+                                                               : kInvalidHandle;
+            if (vs != kInvalidHandle) device->destroy_shader(vs);
+            if (fs != kInvalidHandle) device->destroy_shader(fs);
+            return pipe;
+        };
+        auto render_and_sample = [&](rhi::PipelineHandle pipe, f32 r, f32 g, f32 b, f32 a,
+                                     u8 out[4]) -> bool {
+            device->bind_framebuffer(fb);
+            device->set_viewport(0, 0, 16, 16);
+            device->clear(0.2f, 0.4f, 0.6f, 1.0f);
+            device->bind_pipeline(pipe);
+            device->bind_vertex_buffer(vbo);
+            device->set_uniform_vec4(pipe, "uColor", r, g, b, a);
+            device->draw(rhi::PrimitiveType::TriangleStrip, 4);
+            device->bind_framebuffer(kInvalidHandle);
+            return read_pixel_u8(*device, fb, 8, 8, out);
+        };
+        const bool setup_ok = fb != kInvalidHandle && vbo != kInvalidHandle;
+        rhi::PipelineHandle pipe_a = kInvalidHandle;
+        rhi::PipelineHandle pipe_add = kInvalidHandle;
+        rhi::PipelineHandle pipe_pre = kInvalidHandle;
+        rhi::PipelineHandle pipe_mul = kInvalidHandle;
+        if (setup_ok) {
+            pipe_a = make_blend_pipeline(rhi::BlendMode::Alpha);
+            pipe_add = make_blend_pipeline(rhi::BlendMode::Additive);
+            pipe_pre = make_blend_pipeline(rhi::BlendMode::Premultiplied);
+            pipe_mul = make_blend_pipeline(rhi::BlendMode::Multiply);
+        }
+        u8 pa[4] = {}, p_add[4] = {}, p_pre[4] = {}, p_mul[4] = {};
+        const bool pipes_ok = setup_ok && pipe_a != kInvalidHandle &&
+                              pipe_add != kInvalidHandle && pipe_pre != kInvalidHandle &&
+                              pipe_mul != kInvalidHandle;
+        const bool r_ok = pipes_ok &&
+                          render_and_sample(pipe_a, 1.0f, 0.0f, 0.0f, 0.5f, pa) &&
+                          render_and_sample(pipe_add, 1.0f, 0.0f, 0.0f, 0.5f, p_add) &&
+                          render_and_sample(pipe_pre, 0.5f, 0.0f, 0.0f, 0.5f, p_pre) &&
+                          render_and_sample(pipe_mul, 0.5f, 0.5f, 0.5f, 1.0f, p_mul);
+        log(LogLevel::Info,
+            "[verify] blend pixels alpha=[%u,%u,%u] add=[%u,%u,%u] pre=[%u,%u,%u] mul=[%u,%u,%u]",
+            pa[0], pa[1], pa[2], p_add[0], p_add[1], p_add[2], p_pre[0], p_pre[1], p_pre[2],
+            p_mul[0], p_mul[1], p_mul[2]);
+        const bool alpha_ok = r_ok && std::abs(static_cast<int>(pa[0]) - 153) <= 3 &&
+                              std::abs(static_cast<int>(pa[1]) - 51) <= 3 &&
+                              std::abs(static_cast<int>(pa[2]) - 77) <= 3;
+        const bool additive_ok = r_ok && std::abs(static_cast<int>(p_add[0]) - 178) <= 3 &&
+                                 std::abs(static_cast<int>(p_add[1]) - 102) <= 3 &&
+                                 std::abs(static_cast<int>(p_add[2]) - 153) <= 3;
+        const bool premul_ok = r_ok &&
+                               std::abs(static_cast<int>(p_pre[0]) - static_cast<int>(pa[0])) <= 2 &&
+                               std::abs(static_cast<int>(p_pre[1]) - static_cast<int>(pa[1])) <= 2 &&
+                               std::abs(static_cast<int>(p_pre[2]) - static_cast<int>(pa[2])) <= 2;
+        const bool multiply_ok = r_ok && std::abs(static_cast<int>(p_mul[0]) - 26) <= 3 &&
+                                 std::abs(static_cast<int>(p_mul[1]) - 51) <= 3 &&
+                                 std::abs(static_cast<int>(p_mul[2]) - 77) <= 3;
+        v.check(alpha_ok, "rhi blend: alpha pipeline blends src_alpha/one_minus_src_alpha");
+        v.check(additive_ok, "rhi blend: additive pipeline adds src_alpha*color");
+        v.check(premul_ok, "rhi blend: premultiplied pipeline matches alpha for premultiplied src");
+        v.check(multiply_ok, "rhi blend: multiply pipeline modulates dst by src color");
+        if (pipe_a != kInvalidHandle) device->destroy_pipeline(pipe_a);
+        if (pipe_add != kInvalidHandle) device->destroy_pipeline(pipe_add);
+        if (pipe_pre != kInvalidHandle) device->destroy_pipeline(pipe_pre);
+        if (pipe_mul != kInvalidHandle) device->destroy_pipeline(pipe_mul);
+        if (vbo != kInvalidHandle) device->destroy_buffer(vbo);
+        if (fb != kInvalidHandle) device->destroy_framebuffer(fb);
+    }
+
+    // ---- 3c) 缓冲回读 + Transform Feedback + 点精灵 ----
+    {
+        const f32 src_vals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        rhi::BufferDesc rb_desc{rhi::BufferType::Vertex, rhi::BufferUsage::Static,
+                                static_cast<u32>(sizeof(src_vals))};
+        rhi::BufferHandle rb = device->create_buffer(rb_desc, src_vals);
+        f32 out_vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const bool rb_ok = rb != kInvalidHandle &&
+                           device->read_buffer(rb, out_vals, sizeof(out_vals), 0) &&
+                           out_vals[0] == 1.0f && out_vals[1] == 2.0f &&
+                           out_vals[2] == 3.0f && out_vals[3] == 4.0f;
+        f32 part_vals[2] = {0.0f, 0.0f};
+        const bool rb_offset_ok = rb != kInvalidHandle &&
+                                  device->read_buffer(rb, part_vals, sizeof(part_vals), 8) &&
+                                  part_vals[0] == 3.0f && part_vals[1] == 4.0f;
+        f32 bad_vals[4] = {};
+        const bool rb_bad = rb != kInvalidHandle &&
+                            !device->read_buffer(rb, bad_vals, sizeof(f32), 16) &&
+                            !device->read_buffer(rb, bad_vals, sizeof(f32) * 5, 0) &&
+                            !device->read_buffer(rb, bad_vals, 0, 0) &&
+                            !device->read_buffer(rb, nullptr, sizeof(f32), 0) &&
+                            !device->read_buffer(kInvalidHandle, bad_vals, sizeof(f32), 0);
+        log(LogLevel::Info, "[verify] read_buffer full=[%.1f,%.1f,%.1f,%.1f] offset=[%.1f,%.1f]",
+            out_vals[0], out_vals[1], out_vals[2], out_vals[3], part_vals[0], part_vals[1]);
+        v.check(rb_ok && rb_offset_ok, "rhi read_buffer returns GPU buffer bytes with offset");
+        v.check(rb_bad, "rhi read_buffer rejects out-of-range/null/zero/invalid requests");
+        if (rb != kInvalidHandle) device->destroy_buffer(rb);
+    }
+    {
+        const char *tf_vs = R"GLSL(
+#version 330 core
+layout(location = 0) in vec4 aIn;
+out vec4 vOut;
+void main()
+{
+    vOut = aIn * 2.0 + vec4(1.0, -1.0, 0.5, 2.0);
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+}
+)GLSL";
+        const char *tf_fs = R"GLSL(
+#version 330 core
+out vec4 FragColor;
+void main() { FragColor = vec4(0.0); }
+)GLSL";
+        rhi::ShaderDesc vsd{};
+        vsd.stage = rhi::ShaderStage::Vertex;
+        vsd.source = tf_vs;
+        rhi::ShaderDesc fsd{};
+        fsd.stage = rhi::ShaderStage::Fragment;
+        fsd.source = tf_fs;
+        const rhi::ShaderHandle vs = device->create_shader(vsd);
+        const rhi::ShaderHandle fs = device->create_shader(fsd);
+        const rhi::VertexAttribute attrs[1] = {{0, 4, 0, rhi::VertexAttribType::Float, 0}};
+        const char *const varyings[1] = {"vOut"};
+        rhi::PipelineDesc pd{};
+        pd.vertex_shader = vs;
+        pd.fragment_shader = fs;
+        pd.attributes = attrs;
+        pd.attribute_count = 1;
+        pd.stride_bytes = 16;
+        pd.depth_test = false;
+        pd.depth_write = false;
+        pd.cull_back = false;
+        pd.blend = false;
+        pd.transform_feedback_varyings = varyings;
+        pd.transform_feedback_varying_count = 1;
+        pd.transform_feedback_interleaved = true;
+        const rhi::PipelineHandle tf_pipe =
+            (vs != kInvalidHandle && fs != kInvalidHandle) ? device->create_pipeline(pd)
+                                                           : kInvalidHandle;
+        rhi::PipelineDesc pd_plain = pd;
+        pd_plain.transform_feedback_varyings = nullptr;
+        pd_plain.transform_feedback_varying_count = 0;
+        const rhi::PipelineHandle plain_pipe =
+            (vs != kInvalidHandle && fs != kInvalidHandle) ? device->create_pipeline(pd_plain)
+                                                           : kInvalidHandle;
+        if (vs != kInvalidHandle) device->destroy_shader(vs);
+        if (fs != kInvalidHandle) device->destroy_shader(fs);
+
+        const f32 inputs[16] = {1.0f, 2.0f, 3.0f, 4.0f,
+                                2.0f, 4.0f, 6.0f, 8.0f,
+                                0.0f, 0.0f, 0.0f, 0.0f,
+                                -1.0f, -1.0f, -1.0f, -1.0f};
+        rhi::BufferDesc ib_desc{rhi::BufferType::Vertex, rhi::BufferUsage::Static,
+                                static_cast<u32>(sizeof(inputs))};
+        const rhi::BufferHandle in_buf = device->create_buffer(ib_desc, inputs);
+        rhi::BufferDesc cb_desc{rhi::BufferType::Vertex, rhi::BufferUsage::Stream,
+                                static_cast<u32>(sizeof(inputs))};
+        const rhi::BufferHandle cap_buf = device->create_buffer(cb_desc, nullptr);
+        bool tf_ok = tf_pipe != kInvalidHandle && plain_pipe != kInvalidHandle &&
+                     in_buf != kInvalidHandle && cap_buf != kInvalidHandle;
+        bool tf_match = false;
+        bool tf_rejects = false;
+        if (tf_ok) {
+            device->bind_pipeline(tf_pipe);
+            device->bind_vertex_buffer(in_buf);
+            device->set_rasterizer_discard(true);
+            const bool begun = device->begin_transform_feedback(
+                cap_buf, rhi::TransformFeedbackPrimitive::Points);
+            if (begun) {
+                device->draw(rhi::PrimitiveType::Points, 4);
+                const bool nested = device->begin_transform_feedback(
+                    cap_buf, rhi::TransformFeedbackPrimitive::Points);
+                device->end_transform_feedback();
+                f32 captured[16] = {};
+                const bool read_ok = device->read_buffer(cap_buf, captured, sizeof(captured), 0);
+                if (read_ok && !nested) {
+                    tf_match = true;
+                    for (int i = 0; i < 4; ++i) {
+                        const f32 ex = inputs[i * 4 + 0] * 2.0f + 1.0f;
+                        const f32 ey = inputs[i * 4 + 1] * 2.0f - 1.0f;
+                        const f32 ez = inputs[i * 4 + 2] * 2.0f + 0.5f;
+                        const f32 ew = inputs[i * 4 + 3] * 2.0f + 2.0f;
+                        if (captured[i * 4 + 0] != ex || captured[i * 4 + 1] != ey ||
+                            captured[i * 4 + 2] != ez || captured[i * 4 + 3] != ew)
+                            tf_match = false;
+                    }
+                }
+                log(LogLevel::Info,
+                    "[verify] transform feedback captured[0]=[%.1f,%.1f,%.1f,%.1f] match=%d",
+                    captured[0], captured[1], captured[2], captured[3], tf_match ? 1 : 0);
+            }
+            device->set_rasterizer_discard(false);
+            device->bind_pipeline(plain_pipe);
+            device->bind_vertex_buffer(in_buf);
+            log(LogLevel::Info,
+                "[verify] expected error case: begin_transform_feedback without varyings");
+            const bool plain_reject = !device->begin_transform_feedback(
+                cap_buf, rhi::TransformFeedbackPrimitive::Points);
+            device->bind_pipeline(tf_pipe);
+            device->bind_vertex_buffer(in_buf);
+            log(LogLevel::Info,
+                "[verify] expected error case: begin_transform_feedback invalid capture");
+            const bool invalid_reject = !device->begin_transform_feedback(
+                kInvalidHandle, rhi::TransformFeedbackPrimitive::Points);
+            device->bind_pipeline(kInvalidHandle);
+            device->end_transform_feedback();
+            tf_rejects = plain_reject && invalid_reject;
+        }
+        v.check(tf_ok && tf_match, "rhi transform feedback captures varyings into buffer");
+        v.check(tf_ok && tf_rejects,
+                "rhi transform feedback rejects missing varyings/invalid capture");
+        if (in_buf != kInvalidHandle) device->destroy_buffer(in_buf);
+        if (cap_buf != kInvalidHandle) device->destroy_buffer(cap_buf);
+        if (tf_pipe != kInvalidHandle) device->destroy_pipeline(tf_pipe);
+        if (plain_pipe != kInvalidHandle) device->destroy_pipeline(plain_pipe);
+    }
+    {
+        const char *pt_vs = R"GLSL(
+#version 330 core
+void main()
+{
+    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+    gl_PointSize = 16.0;
+}
+)GLSL";
+        const char *pt_fs = R"GLSL(
+#version 330 core
+out vec4 FragColor;
+void main()
+{
+    vec2 p = gl_PointCoord * 2.0 - 1.0;
+    float inside = length(p) <= 1.0 ? 1.0 : 0.0;
+    FragColor = vec4(0.25, 0.5, 0.75, 1.0) * inside;
+}
+)GLSL";
+        rhi::ShaderDesc vsd{};
+        vsd.stage = rhi::ShaderStage::Vertex;
+        vsd.source = pt_vs;
+        rhi::ShaderDesc fsd{};
+        fsd.stage = rhi::ShaderStage::Fragment;
+        fsd.source = pt_fs;
+        const rhi::ShaderHandle vs = device->create_shader(vsd);
+        const rhi::ShaderHandle fs = device->create_shader(fsd);
+        rhi::PipelineDesc pd{};
+        pd.vertex_shader = vs;
+        pd.fragment_shader = fs;
+        pd.depth_test = false;
+        pd.depth_write = false;
+        pd.cull_back = false;
+        pd.blend = false;
+        pd.point_size_from_shader = true;
+        const rhi::PipelineHandle pt_pipe =
+            (vs != kInvalidHandle && fs != kInvalidHandle) ? device->create_pipeline(pd)
+                                                           : kInvalidHandle;
+        if (vs != kInvalidHandle) device->destroy_shader(vs);
+        if (fs != kInvalidHandle) device->destroy_shader(fs);
+        const f32 dummy_vertex[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        rhi::BufferDesc vb_desc{rhi::BufferType::Vertex, rhi::BufferUsage::Static,
+                                static_cast<u32>(sizeof(dummy_vertex))};
+        const rhi::BufferHandle dummy_vbo = device->create_buffer(vb_desc, dummy_vertex);
+        rhi::FramebufferDesc fb_desc{};
+        fb_desc.width = 32;
+        fb_desc.height = 32;
+        fb_desc.color_format = rhi::TextureFormat::RGBA8;
+        fb_desc.depth = false;
+        const rhi::FramebufferHandle fb = device->create_framebuffer(fb_desc);
+        bool sprite_ok = false;
+        if (pt_pipe != kInvalidHandle && dummy_vbo != kInvalidHandle && fb != kInvalidHandle) {
+            device->bind_framebuffer(fb);
+            device->set_viewport(0, 0, 32, 32);
+            device->clear(0.0f, 0.0f, 0.0f, 1.0f);
+            device->bind_pipeline(pt_pipe);
+            device->bind_vertex_buffer(dummy_vbo);
+            device->draw(rhi::PrimitiveType::Points, 1);
+            u8 all_px[32 * 32 * 4] = {};
+            const bool fr = device->read_pixels(0, 0, 32, 32, all_px, sizeof(all_px));
+            device->bind_framebuffer(kInvalidHandle);
+            const u8 *center = &all_px[(16 * 32 + 16) * 4];
+            const bool center_ok = std::abs(static_cast<int>(center[0]) - 64) <= 3 &&
+                                   std::abs(static_cast<int>(center[1]) - 128) <= 3 &&
+                                   std::abs(static_cast<int>(center[2]) - 191) <= 3;
+            u32 lit = 0;
+            if (fr) {
+                for (u32 i = 0; i < 32 * 32; ++i) {
+                    if (all_px[i * 4 + 0] > 10 || all_px[i * 4 + 1] > 10 ||
+                        all_px[i * 4 + 2] > 10)
+                        ++lit;
+                }
+            }
+            log(LogLevel::Info,
+                "[verify] point sprite center=[%u,%u,%u] lit_pixels=%u max_point_size=%.1f",
+                center[0], center[1], center[2], lit,
+                static_cast<double>(device->max_point_size()));
+            sprite_ok = fr && center_ok && lit >= 80;
+        }
+        v.check(sprite_ok, "rhi point sprite shader writes gl_PointSize and gl_PointCoord disc");
+        v.check(device->max_point_size() >= 16.0f, "rhi max_point_size reports a usable range");
+        if (fb != kInvalidHandle) device->destroy_framebuffer(fb);
+        if (dummy_vbo != kInvalidHandle) device->destroy_buffer(dummy_vbo);
+        if (pt_pipe != kInvalidHandle) device->destroy_pipeline(pt_pipe);
+    }
+
     // ---- 4) 采样器对象（纹理参数 Nearest/Clamp vs 采样器 Linear/Repeat） ----
     {
         const u8 tex_px[2 * 2 * 4] = {
@@ -2691,6 +3867,130 @@ bool run_verify(const script::SceneConfig &config, script::SceneRuntime *runtime
             }
             v.check(ok_all, "RGTC2 compressed blocks sample red/green channels");
             device->destroy_texture(t2);
+        }
+
+        // BC7 / ASTC 4x4：按 GL 扩展能力查询，不支持时明确拒绝，支持时上传并采样
+        v.check(device->supports_texture_format(rhi::TextureFormat::RGBA8),
+                "supports_texture_format RGBA8 true");
+        std::vector<u8> bc7_tex(4 * 16, 0);
+        {
+            u8 blk[16] = {};
+            u32 pos = 0;
+            auto put = [&](u32 val, u32 n) {
+                for (u32 i = 0; i < n; ++i) {
+                    if ((val >> i) & 1u) {
+                        blk[(pos + i) >> 3] |= static_cast<u8>(1u << ((pos + i) & 7u));
+                    }
+                }
+                pos += n;
+            };
+            put(1u << 6, 7);
+            put(32, 7); put(32, 7);
+            put(64, 7); put(64, 7);
+            put(96, 7); put(96, 7);
+            put(127, 7); put(127, 7);
+            put(0, 1); put(0, 1);
+            put(0, 3);
+            for (int i = 0; i < 15; ++i) put(0, 4);
+            for (int b = 0; b < 4; ++b) std::memcpy(bc7_tex.data() + b * 16, blk, 16);
+        }
+        std::vector<u8> astc_tex(4 * 16, 0);
+        {
+            const u8 blk[16] = {0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                64, 64, 128, 128, 192, 192, 255, 255};
+            for (int b = 0; b < 4; ++b) std::memcpy(astc_tex.data() + b * 16, blk, 16);
+        }
+        const bool bc7_avail = device->supports_texture_format(rhi::TextureFormat::BC7_RGBA);
+        if (!bc7_avail) {
+            log(LogLevel::Info,
+                "[verify] expected error case: BC7 texture rejected without BPTC extension");
+        }
+        td = rhi::TextureDesc{};
+        td.width = 8;
+        td.height = 8;
+        td.format = rhi::TextureFormat::BC7_RGBA;
+        td.min_filter = rhi::TextureFilter::Nearest;
+        td.mag_filter = rhi::TextureFilter::Nearest;
+        td.wrap_u = rhi::TextureWrap::ClampToEdge;
+        td.wrap_v = rhi::TextureWrap::ClampToEdge;
+        td.data = bc7_tex.data();
+        rhi::TextureHandle tbc7 = setup_ok ? device->create_texture(td) : kInvalidHandle;
+        if (bc7_avail) {
+            v.check(tbc7 != kInvalidHandle, "BC7_RGBA compressed texture created when BPTC available");
+            if (tbc7 != kInvalidHandle) {
+                draw_texture_sample(*device, pipe, scene.fullscreen_vbo, fb8, 16, 16, tbc7,
+                                    kInvalidHandle, 0.5f, 0.5f);
+                u8 px[4] = {};
+                const bool rok = read_pixel_u8(*device, fb8, 8, 8, px);
+                v.check(rok && std::abs(static_cast<int>(px[0]) - 64) <= 2 &&
+                            std::abs(static_cast<int>(px[1]) - 128) <= 2 &&
+                            std::abs(static_cast<int>(px[2]) - 192) <= 2 &&
+                            std::abs(static_cast<int>(px[3]) - 254) <= 2,
+                        "BC7_RGBA solid block samples expected color");
+                device->destroy_texture(tbc7);
+            }
+        } else {
+            v.check(tbc7 == kInvalidHandle, "BC7_RGBA rejected explicitly when BPTC unavailable");
+            td.cpu_decode = cpu_decode_bc7_cb;
+            rhi::TextureHandle tbc7_cpu = setup_ok ? device->create_texture(td) : kInvalidHandle;
+            v.check(tbc7_cpu != kInvalidHandle, "BC7_RGBA CPU fallback texture created");
+            if (setup_ok && tbc7_cpu != kInvalidHandle) {
+                draw_texture_sample(*device, pipe, scene.fullscreen_vbo, fb8, 16, 16, tbc7_cpu,
+                                    kInvalidHandle, 0.5f, 0.5f);
+                u8 px[4] = {};
+                const bool rok = read_pixel_u8(*device, fb8, 8, 8, px);
+                v.check(rok && std::abs(static_cast<int>(px[0]) - 64) <= 2 &&
+                            std::abs(static_cast<int>(px[1]) - 128) <= 2 &&
+                            std::abs(static_cast<int>(px[2]) - 192) <= 2 &&
+                            std::abs(static_cast<int>(px[3]) - 254) <= 2,
+                        "BC7_RGBA CPU fallback samples expected color");
+                device->destroy_texture(tbc7_cpu);
+            }
+            td.cpu_decode = nullptr;
+        }
+        const bool astc_avail =
+            device->supports_texture_format(rhi::TextureFormat::ASTC_4x4_RGBA);
+        if (!astc_avail) {
+            log(LogLevel::Info,
+                "[verify] expected error case: ASTC texture rejected without ASTC LDR extension");
+        }
+        td.format = rhi::TextureFormat::ASTC_4x4_RGBA;
+        td.data = astc_tex.data();
+        rhi::TextureHandle tastc = setup_ok ? device->create_texture(td) : kInvalidHandle;
+        if (astc_avail) {
+            v.check(tastc != kInvalidHandle,
+                    "ASTC_4x4_RGBA compressed texture created when ASTC LDR available");
+            if (tastc != kInvalidHandle) {
+                draw_texture_sample(*device, pipe, scene.fullscreen_vbo, fb8, 16, 16, tastc,
+                                    kInvalidHandle, 0.5f, 0.5f);
+                u8 px[4] = {};
+                const bool rok = read_pixel_u8(*device, fb8, 8, 8, px);
+                v.check(rok && std::abs(static_cast<int>(px[0]) - 64) <= 2 &&
+                            std::abs(static_cast<int>(px[1]) - 128) <= 2 &&
+                            std::abs(static_cast<int>(px[2]) - 192) <= 2 &&
+                            std::abs(static_cast<int>(px[3]) - 255) <= 2,
+                        "ASTC_4x4_RGBA void-extent block samples expected color");
+                device->destroy_texture(tastc);
+            }
+        } else {
+            v.check(tastc == kInvalidHandle,
+                    "ASTC_4x4_RGBA rejected explicitly when ASTC LDR unavailable");
+            td.cpu_decode = cpu_decode_astc_cb;
+            rhi::TextureHandle tastc_cpu = setup_ok ? device->create_texture(td) : kInvalidHandle;
+            v.check(tastc_cpu != kInvalidHandle, "ASTC_4x4_RGBA CPU fallback texture created");
+            if (setup_ok && tastc_cpu != kInvalidHandle) {
+                draw_texture_sample(*device, pipe, scene.fullscreen_vbo, fb8, 16, 16, tastc_cpu,
+                                    kInvalidHandle, 0.5f, 0.5f);
+                u8 px[4] = {};
+                const bool rok = read_pixel_u8(*device, fb8, 8, 8, px);
+                v.check(rok && std::abs(static_cast<int>(px[0]) - 64) <= 2 &&
+                            std::abs(static_cast<int>(px[1]) - 128) <= 2 &&
+                            std::abs(static_cast<int>(px[2]) - 192) <= 2 &&
+                            std::abs(static_cast<int>(px[3]) - 255) <= 2,
+                        "ASTC_4x4_RGBA CPU fallback samples expected color");
+                device->destroy_texture(tastc_cpu);
+            }
+            td.cpu_decode = nullptr;
         }
 
         // 负例：压缩纹理空数据 / 非 4 倍数尺寸
@@ -4784,6 +6084,42 @@ bool run_self_test()
         ok = expect_true("undo stack labels + depth trim",
                          ok1 && us.undo_count() == 2 && us.next_undo_label() == "c" &&
                              us.next_redo_label().empty()) && ok;
+    }
+    {
+        using namespace octa::world;
+        CubeWorld wall(4);
+        for (i32 y = 0; y < 16; ++y)
+            for (i32 z = 0; z < 16; ++z) wall.set_cube(5, y, z, CubeKind::Solid, 1);
+        Pvs pvs;
+        const bool built = pvs.compute_from_world(wall, 4);
+        pvs.set_view_cell({10.0f, 8.0f, 8.0f});
+        ok = expect_true("pvs view cells + conservative shaft",
+                         built && pvs.stats().view_cells == 64 &&
+                             pvs.stats().occluder_nodes <= 4 &&
+                             pvs.stats().dedup_saved > 0 &&
+                             pvs.is_occluded({{1.5f, 6.0f, 6.0f}, {2.5f, 7.0f, 7.0f}}) &&
+                             !pvs.is_occluded({{9.5f, 6.0f, 6.0f}, {10.5f, 7.0f, 7.0f}})) && ok;
+        BakeParams bp;
+        bp.atlas_size = 128;
+        bp.max_surface_size = 4;
+        bp.color_variation = 0.0f;
+        bp.shadows = false;
+        bp.bounce = 0.0f;
+        bp.lighterror = 255;
+        BakeLight sun;
+        sun.dir = {0.0f, -1.0f, 0.0f};
+        LightmapSet lm;
+        const bool baked = bake_lightmaps(wall, {sun}, lm, bp);
+        ok = expect_true("lightmap atlas bake + constant collapse + dedup",
+                         baked && lm.valid() && !lm.atlases.empty() &&
+                             lm.stats.constant_faces > 0 && lm.stats.dedup > 0 &&
+                             lm.surfaces.size() == lm.stats.surfaces) && ok;
+        LightmappedCubeMesh cm;
+        const bool mesh_ok = build_lightmapped_cube_mesh(wall, lm, cm, 1.0f, &pvs,
+                                                         {10.0f, 8.0f, 8.0f});
+        ok = expect_true("lightmapped cube mesh + PVS face cull",
+                         mesh_ok && cm.valid() && cm.culled_faces > 0 &&
+                             cm.total_faces == lm.surfaces.size()) && ok;
     }
 
     if (ok) {

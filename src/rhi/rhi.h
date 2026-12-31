@@ -27,10 +27,20 @@ enum class IndexType : u32 { U16, U32 };
 
 // RGB8/RGBA8：8-bit 未压缩；RGBA16F/RGBA32F：浮点纹理（data 按 f32 RGBA 解释）；
 // RGTC1_RED/RGTC2_RG：OpenGL 3.3 Core 压缩纹理（4x4 块，8/16 字节，data 为压缩块流）；
+// BC1_RGB/BC3_RGBA：S3TC/DXT1/DXT5 压缩纹理（4x4 块，8/16 字节，可由 texcodec::encode 产出）；
+// BC7_RGBA：BPTC 压缩纹理（4x4 块，16 字节）；ASTC_4x4_RGBA：ASTC LDR 4x4（16 字节）；
 // Depth24：24 位深度纹理（不可作为颜色附件，可用作可采样深度附件/阴影贴图）
-enum class TextureFormat : u32 { RGB8, RGBA8, RGBA16F, RGBA32F, RGTC1_RED, RGTC2_RG, Depth24 };
+enum class TextureFormat : u32 {
+    RGB8, RGBA8, RGBA16F, RGBA32F, RGTC1_RED, RGTC2_RG, BC1_RGB, BC3_RGBA, Depth24,
+    BC7_RGBA, ASTC_4x4_RGBA
+};
 enum class TextureFilter : u32 { Nearest, Linear };
 enum class TextureWrap : u32 { Repeat, ClampToEdge };
+
+// 可选：压缩格式在 GL 扩展不可用时的显式 CPU 解码回退（不改变 supports_texture_format 的原生能力结果）。
+// 回调把 width*height 个 4x4 压缩块解码为行主序 RGBA8（width*height*4 字节）；返回 false 拒绝。
+using CpuTextureDecodeFn = bool (*)(u32 width, u32 height, const u8 *block_data, u8 *rgba_out,
+                                    void *user);
 
 struct TextureDesc {
     u32 width = 0;
@@ -43,6 +53,9 @@ struct TextureDesc {
     bool generate_mipmaps = false;
     // 行主序像素数据；允许为空表示未初始化内容（压缩格式要求非空）
     const void *data = nullptr;
+    // 非空时：压缩格式在驱动不支持时可显式回退为 CPU 解码后的 RGBA8 上传（默认空=明确拒绝）
+    CpuTextureDecodeFn cpu_decode = nullptr;
+    void *cpu_decode_user = nullptr;
 };
 
 // 独立采样器对象：绑定到纹理单元后覆盖纹理自身的过滤/环绕参数
@@ -109,6 +122,10 @@ struct UniformBlockBinding {
     u32 binding = 0;
 };
 
+// 混合模式：None=禁用混合；Alpha=SRC_ALPHA/ONE_MINUS_SRC_ALPHA；
+// Additive=SRC_ALPHA/ONE；Premultiplied=ONE/ONE_MINUS_SRC_ALPHA；Multiply=DST_COLOR/ZERO
+enum class BlendMode : u32 { None, Alpha, Additive, Premultiplied, Multiply };
+
 struct PipelineDesc {
     ShaderHandle vertex_shader = kInvalidHandle;
     ShaderHandle fragment_shader = kInvalidHandle;
@@ -120,13 +137,23 @@ struct PipelineDesc {
     bool depth_test = true;
     bool depth_write = true;
     bool cull_back = false;
+    // 兼容字段：true 等效 Alpha 混合；blend_mode 非 None 时优先按 blend_mode 执行
     bool blend = false;
+    BlendMode blend_mode = BlendMode::None;
+    // 点精灵：启用后由顶点/几何着色器写 gl_PointSize（GL_PROGRAM_POINT_SIZE）
+    bool point_size_from_shader = false;
+    // Transform feedback 捕获 varying 名称（必须在 link 前指定）；count>0 时启用捕获
+    const char *const *transform_feedback_varyings = nullptr;
+    u32 transform_feedback_varying_count = 0;
+    // true=交错输出（GL_INTERLEAVED_ATTRIBS）；false=分离输出（GL_SEPARATE_ATTRIBS）
+    bool transform_feedback_interleaved = true;
     // 可选：把 shader uniform block 绑定到指定 binding point
     const UniformBlockBinding *uniform_blocks = nullptr;
     u32 uniform_block_count = 0;
 };
 
 enum class PrimitiveType : u32 { Triangles, TriangleStrip, Lines, Points };
+enum class TransformFeedbackPrimitive : u32 { Points, Lines, Triangles };
 
 // OpenGL 3.3 Core 为首个实现；接口不暴露 GL/Win32 类型，保留后续接 Vulkan 的余地
 class Device {
@@ -140,6 +167,8 @@ public:
     virtual BufferHandle create_buffer(const BufferDesc &desc, const void *data) = 0;
     // 在 offset_bytes 处更新 size_bytes 字节，要求不越界；data 非空
     virtual bool update_buffer(BufferHandle h, const void *data, u32 size_bytes, u32 offset_bytes) = 0;
+    // 从 GPU buffer 回读字节到 CPU：offset + size 不得越界；out 非空、size_bytes > 0
+    virtual bool read_buffer(BufferHandle h, void *out, u32 size_bytes, u32 offset_bytes) = 0;
     virtual void destroy_buffer(BufferHandle h) = 0;
 
     virtual ShaderHandle create_shader(const ShaderDesc &desc) = 0;
@@ -150,6 +179,8 @@ public:
 
     virtual TextureHandle create_texture(const TextureDesc &desc) = 0;
     virtual void destroy_texture(TextureHandle h) = 0;
+    // 查询后端对指定纹理格式（含压缩格式扩展）的支持能力；未初始化为 false
+    virtual bool supports_texture_format(TextureFormat format) const = 0;
 
     virtual SamplerHandle create_sampler(const SamplerDesc &desc) = 0;
     virtual void destroy_sampler(SamplerHandle h) = 0;
@@ -199,6 +230,16 @@ public:
     virtual void draw_instanced(PrimitiveType type, u32 vertex_count, u32 instance_count) = 0;
     virtual void draw_indexed_instanced(PrimitiveType type, u32 index_count, IndexType index_type,
                                         u32 instance_count, u32 index_offset_bytes = 0) = 0;
+
+    // Transform feedback：须已绑定声明了捕获 varyings 的 pipeline；capture 须为 Vertex/Stream 缓冲。
+    // begin 成功后由后续 draw 系列触发捕获，end 结束并解绑。
+    virtual bool begin_transform_feedback(BufferHandle capture,
+                                          TransformFeedbackPrimitive primitive) = 0;
+    virtual void end_transform_feedback() = 0;
+    // 光栅化丢弃开关（Transform Feedback 仅模拟场景）；调用方负责关闭
+    virtual void set_rasterizer_discard(bool enabled) = 0;
+    // 设备支持的最大点精灵像素尺寸（GL_ALIASED_POINT_SIZE_RANGE 上限）；未初始化返回 0
+    virtual f32 max_point_size() const = 0;
 
     // 从当前绑定的 framebuffer 读取 RGBA8 像素（左下原点）；out_size 必须 >= width*height*4
     virtual bool read_pixels(u32 x, u32 y, u32 width, u32 height, u8 *rgba_out, u32 out_size) = 0;

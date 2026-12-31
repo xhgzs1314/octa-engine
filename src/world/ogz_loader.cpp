@@ -148,7 +148,6 @@ bool load_cube(BinaryReader &r, OgzMap &out, u32 level,
                     !r.read_u8(vertmask) || !r.read_u8(numverts_field)) {
                     return false;
                 }
-                (void)lmid0; (void)lmid1;
                 const int layerverts = numverts_field & 15;
                 const int numverts = (numverts_field & 0x80) ? layerverts * 2 : layerverts;
                 if (numverts == 0) continue;
@@ -170,7 +169,20 @@ bool load_cube(BinaryReader &r, OgzMap &out, u32 level,
                     }
                 }
                 if (hasxyz && !r.skip(static_cast<std::size_t>(layerverts) * 4)) return false;
-                if (hasuv && !r.skip(static_cast<std::size_t>(layerverts) * 4)) return false;
+                if (hasuv && layerverts == 4 && f < 6) {
+                    u16 raw[8];
+                    if (!r.read_bytes(raw, sizeof(raw))) return false;
+                    node.face_lm_id[f] = lmid0;
+                    node.face_has_uv[f] = true;
+                    for (int k = 0; k < 4; ++k) {
+                        node.face_corner_uv[f][k] = {
+                            static_cast<f32>(raw[k * 2]) / 65535.0f,
+                            static_cast<f32>(raw[k * 2 + 1]) / 65535.0f};
+                    }
+                    (void)lmid1;
+                } else if (hasuv && !r.skip(static_cast<std::size_t>(layerverts) * 4)) {
+                    return false;
+                }
                 if (hasnorm && !r.skip(static_cast<std::size_t>(layerverts) * 2)) return false;
                 if ((numverts_field & 0x80) && hasuv &&
                     !r.skip(static_cast<std::size_t>(layerverts) * 4)) return false;

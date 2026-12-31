@@ -65,6 +65,9 @@ struct PointLightComponent {
 struct InstanceGroupComponent {
     std::string mesh_name;
     std::vector<mat4> transforms;
+    // 可选逐实例属性（与 transforms 下标对应；缺省/不足时 tint=1、emissive=1）
+    std::vector<vec4> tints;
+    std::vector<f32> emissives;
 };
 
 // 动画驱动组件：引用 ResourceRegistry 中的动画资源，不拥有 GPU 缓冲
@@ -88,6 +91,38 @@ struct RenderItem {
     vec4 tint{1.0f, 1.0f, 1.0f, 1.0f};
     std::string pipeline_kind;
     mat4 model{};
+};
+
+// 单次 draw_indexed_instanced 的实例上限；超出按块拆分多次绘制
+constexpr u32 kInstanceChunkSize = 4096;
+
+// 实例数据：与 GPU 实例流布局一致（mat4 + tint + params，共 96 字节）
+struct InstanceItem {
+    mat4 model{};
+    vec4 tint{1.0f, 1.0f, 1.0f, 1.0f};
+    f32 emissive = 1.0f;
+    f32 _pad[3] = {0.0f, 0.0f, 0.0f};
+};
+
+// 实例组渲染批：一个 (mesh, 材质, submesh) 分段 + 全部可见实例，
+// 渲染端对实例流进行单次或分块 draw_indexed_instanced
+struct InstanceBatch {
+    EntityId entity = kInvalidEntity;
+    std::string mesh_name;
+    std::string material_name;
+    std::string pipeline_kind;
+    u32 submesh_index = 0;
+    bool emissive = false;
+    f32 emissive_scale = 1.0f;
+    vec4 tint{1.0f, 1.0f, 1.0f, 1.0f};
+    std::vector<InstanceItem> instances;
+};
+
+// 实例批剔除参数（可选）：视锥按实例包围盒逐个剔除，距离按实例包围盒中心剔除
+struct InstanceBatchCull {
+    const world::Frustum *frustum = nullptr;
+    vec3 eye{};
+    f32 max_distance = 0.0f;  // <= 0 表示不限
 };
 
 struct RaycastResult {
@@ -154,6 +189,10 @@ public:
     Aabb world_bounds(EntityId id) const;
     bool build_render_list(const world::Frustum &frustum, const vec3 &eye,
                            std::vector<RenderItem> &out) const;
+    // 从 InstanceGroupComponent 生成实例批（按 mesh submesh 与 VSlot 材质分段）；
+    // cull 非空时逐实例做视锥与距离剔除，全被剔除的批不产出
+    bool build_instance_batches(std::vector<InstanceBatch> &out,
+                                const InstanceBatchCull *cull = nullptr) const;
     bool raycast(const Ray &ray, f32 max_dist, RaycastResult &out) const;
 
     resource::ResourceRegistry &registry() { return registry_; }

@@ -27,6 +27,7 @@ struct GLFunctions {
     GLenum(APIENTRY *GetError)() = nullptr;
     const GLubyte *(APIENTRY *GetString)(GLenum) = nullptr;
     void(APIENTRY *GetIntegerv)(GLenum, GLint *) = nullptr;
+    void(APIENTRY *GetFloatv)(GLenum, GLfloat *) = nullptr;
     void(APIENTRY *Enable)(GLenum) = nullptr;
     void(APIENTRY *Disable)(GLenum) = nullptr;
     void(APIENTRY *DepthFunc)(GLenum) = nullptr;
@@ -38,8 +39,12 @@ struct GLFunctions {
     void(APIENTRY *BindBuffer)(GLenum, GLuint) = nullptr;
     void(APIENTRY *BufferData)(GLenum, GLsizeiptr, const void *, GLenum) = nullptr;
     void(APIENTRY *BufferSubData)(GLenum, GLintptr, GLsizeiptr, const void *) = nullptr;
+    void(APIENTRY *GetBufferSubData)(GLenum, GLintptr, GLsizeiptr, void *) = nullptr;
     void(APIENTRY *DeleteBuffers)(GLsizei, const GLuint *) = nullptr;
     void(APIENTRY *BindBufferBase)(GLenum, GLuint, GLuint) = nullptr;
+    void(APIENTRY *TransformFeedbackVaryings)(GLuint, GLsizei, const GLchar *const *, GLenum) = nullptr;
+    void(APIENTRY *BeginTransformFeedback)(GLenum) = nullptr;
+    void(APIENTRY *EndTransformFeedback)(void) = nullptr;
 
     GLuint(APIENTRY *CreateShader)(GLenum) = nullptr;
     void(APIENTRY *ShaderSource)(GLuint, GLsizei, const GLchar *const *, const GLint *) = nullptr;

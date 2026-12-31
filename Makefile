@@ -9,10 +9,11 @@ AUTO_MINIMAL_HOOK_SRC = $(if $(filter 1,$(OCTA_SHADOW_AUTO)),src/security/cfi.cp
 LDFLAGS = -lopengl32 -lgdi32 -luser32 -lwindowscodecs -lole32 -lz -lws2_32 -lwinmm
 AR = ar
 
-# qot 编译器与运行时（可按环境覆盖）
+# qot 编译器与运行时（可按环境覆盖）；OCTA_WITH_QOT=0 时不生成 qot 脚本模块产物
 QOT_ROOT ?= E:/QGuoat-jsq/QGuoat/qotc
 QOTC ?= $(QOT_ROOT)/qotc.exe
 QOT_RUNTIME ?= $(QOT_ROOT)/runtime
+OCTA_WITH_QOT ?= 1
 
 # Qt 风格可选模块配置：OCTA_MODULES=core,platform,rhi 或 OCTA_DISABLE=editor,app,verify
 # 也可先 `make config` 落盘 build/config.mk 作为默认配置
@@ -61,6 +62,12 @@ VIDEO_TEST_HDR = src/video/video.h src/resource/image.h src/resource/vfs.h
 PARTICLE_TEST_OUT = bin/particle_test.exe
 PARTICLE_TEST_SRC = test/particle_test.cpp src/particle/particle.cpp src/particle/particle_io.cpp src/particle/particle_gpu.cpp src/particle/particle_renderer.cpp src/rhi/gl/gl_device.cpp src/rhi/gl/gl_loader.cpp src/platform/win32_window.cpp src/core/log.cpp
 PARTICLE_TEST_HDR = src/particle/particle.h src/particle/particle_io.h src/particle/particle_gpu.h src/particle/particle_renderer.h src/particle/particle_point_shaders.h src/rhi/rhi.h
+CONFIG_TEST_OUT = bin/config_test.exe
+CONFIG_TEST_SRC = test/config_test.cpp src/core/cfg_doc.cpp src/core/config.cpp src/core/log.cpp src/config/hot_reload.cpp src/config/scene_layout.cpp src/config/ui_layout.cpp src/platform/paths.cpp src/platform/filesystem.cpp src/platform/win32_window.cpp src/platform/win32_font.cpp src/scene/scene.cpp src/ecs/ecs.cpp src/resource/resource_registry.cpp src/resource/vfs.cpp src/resource/obj_loader.cpp src/resource/image.cpp src/resource/animated_mesh.cpp src/resource/animation.cpp src/resource/md2_loader.cpp src/resource/md3_loader.cpp src/resource/md5_loader.cpp src/resource/iqm_loader.cpp src/resource/smd_loader.cpp src/rhi/gl/gl_device.cpp src/rhi/gl/gl_loader.cpp src/world/bih.cpp src/world/frustum.cpp src/world/cube_world.cpp src/world/lightmap.cpp src/world/pvs.cpp src/world/visibility.cpp src/world/ogz_loader.cpp src/render/renderer.cpp src/editor/ui.cpp src/editor/font.cpp
+CONFIG_TEST_HDR = src/core/cfg_doc.h src/core/config.h src/config/hot_reload.h src/config/scene_layout.h src/config/ui_layout.h src/rhi/rhi.h src/editor/font.h src/editor/ui.h
+I18N_TEST_OUT = bin/i18n_test.exe
+I18N_TEST_SRC = test/i18n_test.cpp src/i18n/localization.cpp src/config/ui_layout.cpp src/core/cfg_doc.cpp src/core/config.cpp src/core/log.cpp src/editor/font.cpp src/editor/ui.cpp src/platform/win32_font.cpp src/platform/win32_window.cpp src/platform/paths.cpp src/platform/filesystem.cpp src/rhi/gl/gl_device.cpp src/rhi/gl/gl_loader.cpp
+I18N_TEST_HDR = src/i18n/localization.h src/config/ui_layout.h src/core/utf8.h src/editor/font.h src/editor/ui.h src/platform/font.h src/rhi/rhi.h
 BRIDGE_OUT = bin/octa_bridge.dll
 QOT_SRC = assets/scripts/scene.qot
 QOT_GEN = build/scene_gen.cpp
@@ -69,10 +76,10 @@ QOT_ALT_SRC = assets/scripts/scene_alt.qot
 QOT_ALT_GEN = build/scene_alt_gen.cpp
 QOT_ALT_OUT = bin/scene_module_alt.dll
 
-.PHONY: all clean clean-all modules config minimal module-rhi security-test gameplay-test net-test texcodec-test platform-test audio-test parse-test video-test particle-test
+.PHONY: all clean clean-all modules config minimal module-rhi security-test gameplay-test net-test texcodec-test platform-test audio-test parse-test video-test particle-test config-test i18n-test
 
 ifeq ($(OCTA_FULL_BUILD),1)
-all: $(OCTA_LIBS) $(BRIDGE_OUT) $(QOT_GEN) $(QOT_OUT) $(QOT_ALT_GEN) $(QOT_ALT_OUT) $(LIB) $(OUT) $(CPP_DEMO_OUT) $(MINIMAL_OUT)
+all: $(OCTA_LIBS) $(BRIDGE_OUT) $(if $(filter 1,$(OCTA_WITH_QOT)),$(QOT_GEN) $(QOT_OUT) $(QOT_ALT_GEN) $(QOT_ALT_OUT)) $(LIB) $(OUT) $(CPP_DEMO_OUT) $(MINIMAL_OUT)
 else
 all: $(OCTA_LIBS) $(if $(filter 1,$(OCTA_MINIMAL_OK)),$(MINIMAL_OUT))
 endif
@@ -177,6 +184,16 @@ particle-test: $(PARTICLE_TEST_SRC) $(PARTICLE_TEST_HDR)
 	@if not exist bin mkdir bin
 	$(CXX) $(CXXFLAGS) $(PARTICLE_TEST_SRC) -lopengl32 -lgdi32 -luser32 -o "$(subst /,\,$(PARTICLE_TEST_OUT))"
 
+# 声明式配置/热重载/场景布局/UI 布局独立测试：不进入 all，不依赖 libocta.a/verify，不写 build/obj
+config-test: $(CONFIG_TEST_SRC) $(CONFIG_TEST_HDR)
+	@if not exist bin mkdir bin
+	$(CXX) $(CXXFLAGS) $(CONFIG_TEST_SRC) -lopengl32 -lgdi32 -luser32 -lwindowscodecs -lole32 -lz -o "$(subst /,\,$(CONFIG_TEST_OUT))"
+
+# 多语言/中文渲染独立测试：不进入 all，不依赖 libocta.a/verify，不写 build/obj
+i18n-test: $(I18N_TEST_SRC) $(I18N_TEST_HDR)
+	@if not exist bin mkdir bin
+	$(CXX) $(CXXFLAGS) $(I18N_TEST_SRC) -lopengl32 -lgdi32 -luser32 -o "$(subst /,\,$(I18N_TEST_OUT))"
+
 clean:
 	@if exist "$(subst /,\,$(OUT))" del /q "$(subst /,\,$(OUT))"
 	@if exist "$(subst /,\,$(CPP_DEMO_OUT))" del /q "$(subst /,\,$(CPP_DEMO_OUT))"
@@ -190,6 +207,8 @@ clean:
 	@if exist "$(subst /,\,$(PARSE_TEST_OUT))" del /q "$(subst /,\,$(PARSE_TEST_OUT))"
 	@if exist "$(subst /,\,$(VIDEO_TEST_OUT))" del /q "$(subst /,\,$(VIDEO_TEST_OUT))"
 	@if exist "$(subst /,\,$(PARTICLE_TEST_OUT))" del /q "$(subst /,\,$(PARTICLE_TEST_OUT))"
+	@if exist "$(subst /,\,$(CONFIG_TEST_OUT))" del /q "$(subst /,\,$(CONFIG_TEST_OUT))"
+	@if exist "$(subst /,\,$(I18N_TEST_OUT))" del /q "$(subst /,\,$(I18N_TEST_OUT))"
 	@if exist "$(subst /,\,$(BRIDGE_OUT))" del /q "$(subst /,\,$(BRIDGE_OUT))"
 	@if exist "$(subst /,\,$(QOT_OUT))" del /q "$(subst /,\,$(QOT_OUT))"
 	@if exist "$(subst /,\,$(QOT_ALT_OUT))" del /q "$(subst /,\,$(QOT_ALT_OUT))"

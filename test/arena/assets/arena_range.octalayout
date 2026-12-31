@@ -1,0 +1,245 @@
+# OCTA RANGE — 靶场场景布局（热重载，无需重编译）
+[scene]
+name = "Range"
+clear_color = [0.05, 0.08, 0.11, 1.0]
+camera_eye = [0.0, 1.65, 6.0]
+camera_target = [0.0, 1.65, -10.0]
+camera_fov_deg = 75.0
+
+[[material]]
+name = "mat_range_floor"
+texture = "textures/floor_grid.png"
+pipeline = "textured"
+emissive = 1.0
+
+[[material]]
+name = "mat_range_wall"
+texture = "textures/wall_panel.png"
+pipeline = "textured"
+emissive = 1.0
+
+[[material]]
+name = "mat_pistol"
+texture = "textures/pistol.png"
+pipeline = "textured"
+emissive = 1.0
+
+[[material]]
+name = "mat_target_cyan"
+texture = "textures/target_cyan.png"
+pipeline = "textured"
+emissive = 1.35
+
+[[material]]
+name = "mat_target_gold"
+texture = "textures/target_gold.png"
+pipeline = "textured"
+emissive = 1.35
+
+[[material]]
+name = "mat_target_red"
+texture = "textures/target_red.png"
+pipeline = "textured"
+emissive = 1.35
+
+[[material]]
+name = "mat_range_solid"
+pipeline = "solid"
+emissive = 1.0
+
+[[material]]
+name = "mat_range_glow"
+pipeline = "solid"
+emissive = 3.2
+
+[[material]]
+name = "mat_range_target"
+pipeline = "solid"
+
+[[entity]]
+name = "floor"
+mesh = "cube"
+material = "mat_range_floor"
+position = [0.0, -0.5, -4.0]
+scale = [25.0, 1.0, 25.0]
+tint = [0.85, 0.90, 1.0, 1.0]
+
+[[entity]]
+name = "wall_back"
+mesh = "cube"
+material = "mat_range_wall"
+position = [0.0, 4.0, -16.5]
+scale = [25.0, 8.0, 1.0]
+tint = [0.75, 0.82, 0.96, 1.0]
+
+[[entity]]
+name = "wall_front"
+mesh = "cube"
+material = "mat_range_wall"
+position = [0.0, 4.0, 8.5]
+scale = [25.0, 8.0, 1.0]
+tint = [0.75, 0.82, 0.96, 1.0]
+
+[[entity]]
+name = "wall_left"
+mesh = "cube"
+material = "mat_range_wall"
+position = [-12.5, 4.0, -4.0]
+scale = [1.0, 8.0, 25.0]
+tint = [0.78, 0.85, 0.98, 1.0]
+
+[[entity]]
+name = "wall_right"
+mesh = "cube"
+material = "mat_range_wall"
+position = [12.5, 4.0, -4.0]
+scale = [1.0, 8.0, 25.0]
+tint = [0.78, 0.85, 0.98, 1.0]
+
+[[entity]]
+name = "ceiling"
+mesh = "cube"
+material = "mat_range_wall"
+position = [0.0, 8.0, -4.0]
+scale = [25.0, 0.5, 25.0]
+tint = [0.55, 0.62, 0.74, 1.0]
+
+[[entity]]
+name = "pillar_instances"
+mesh = "cube"
+material = "mat_range_solid"
+instances = [
+    { position = [-11.0, 4.0, -14.8], scale = [0.45, 8.0, 0.45], tint = [0.40, 0.48, 0.62, 1.0], emissive = 1.0 },
+    { position = [-11.0, 4.0, 6.8],   scale = [0.45, 8.0, 0.45], tint = [0.40, 0.48, 0.62, 1.0], emissive = 1.0 },
+    { position = [-4.0, 4.0, -14.8],  scale = [0.45, 8.0, 0.45], tint = [0.40, 0.48, 0.62, 1.0], emissive = 1.0 },
+    { position = [-4.0, 4.0, 6.8],    scale = [0.45, 8.0, 0.45], tint = [0.40, 0.48, 0.62, 1.0], emissive = 1.0 },
+    { position = [4.0, 4.0, -14.8],   scale = [0.45, 8.0, 0.45], tint = [0.40, 0.48, 0.62, 1.0], emissive = 1.0 },
+    { position = [4.0, 4.0, 6.8],     scale = [0.45, 8.0, 0.45], tint = [0.40, 0.48, 0.62, 1.0], emissive = 1.0 },
+    { position = [11.0, 4.0, -14.8],  scale = [0.45, 8.0, 0.45], tint = [0.40, 0.48, 0.62, 1.0], emissive = 1.0 },
+    { position = [11.0, 4.0, 6.8],    scale = [0.45, 8.0, 0.45], tint = [0.40, 0.48, 0.62, 1.0], emissive = 1.0 }
+]
+
+[[entity]]
+name = "lightstrip_a0"
+mesh = "cube"
+material = "mat_range_glow"
+position = [-9.0, 7.6, -10.0]
+scale = [2.4, 0.10, 0.28]
+tint = [0.20, 0.85, 1.0, 1.0]
+emissive = true
+emissive_scale = 2.0
+
+[[entity]]
+name = "lightstrip_b0"
+mesh = "cube"
+material = "mat_range_glow"
+position = [-9.0, 7.6, 0.0]
+scale = [2.4, 0.10, 0.28]
+tint = [1.0, 0.58, 0.22, 1.0]
+emissive = true
+emissive_scale = 2.0
+
+[[entity]]
+name = "lightstrip_a1"
+mesh = "cube"
+material = "mat_range_glow"
+position = [-3.0, 7.6, -10.0]
+scale = [2.4, 0.10, 0.28]
+tint = [0.20, 0.85, 1.0, 1.0]
+emissive = true
+emissive_scale = 2.0
+
+[[entity]]
+name = "lightstrip_b1"
+mesh = "cube"
+material = "mat_range_glow"
+position = [-3.0, 7.6, 0.0]
+scale = [2.4, 0.10, 0.28]
+tint = [1.0, 0.58, 0.22, 1.0]
+emissive = true
+emissive_scale = 2.0
+
+[[entity]]
+name = "lightstrip_a2"
+mesh = "cube"
+material = "mat_range_glow"
+position = [3.0, 7.6, -10.0]
+scale = [2.4, 0.10, 0.28]
+tint = [0.20, 0.85, 1.0, 1.0]
+emissive = true
+emissive_scale = 2.0
+
+[[entity]]
+name = "lightstrip_b2"
+mesh = "cube"
+material = "mat_range_glow"
+position = [3.0, 7.6, 0.0]
+scale = [2.4, 0.10, 0.28]
+tint = [1.0, 0.58, 0.22, 1.0]
+emissive = true
+emissive_scale = 2.0
+
+[[entity]]
+name = "lightstrip_a3"
+mesh = "cube"
+material = "mat_range_glow"
+position = [9.0, 7.6, -10.0]
+scale = [2.4, 0.10, 0.28]
+tint = [0.20, 0.85, 1.0, 1.0]
+emissive = true
+emissive_scale = 2.0
+
+[[entity]]
+name = "lightstrip_b3"
+mesh = "cube"
+material = "mat_range_glow"
+position = [9.0, 7.6, 0.0]
+scale = [2.4, 0.10, 0.28]
+tint = [1.0, 0.58, 0.22, 1.0]
+emissive = true
+emissive_scale = 2.0
+
+[[entity]]
+name = "back_stripe"
+mesh = "cube"
+material = "mat_range_glow"
+position = [0.0, 2.0, -15.9]
+scale = [20.0, 0.12, 0.12]
+tint = [0.18, 0.80, 0.95, 1.0]
+emissive = true
+emissive_scale = 1.8
+
+[[entity]]
+name = "firing_line"
+mesh = "cube"
+material = "mat_range_glow"
+position = [0.0, 0.01, 3.0]
+scale = [22.0, 0.02, 0.10]
+tint = [0.95, 0.62, 0.20, 1.0]
+emissive = true
+emissive_scale = 1.5
+
+[[entity]]
+name = "light_cyan"
+position = [-8.0, 6.2, -10.0]
+light = { color = [0.45, 1.55, 2.10], intensity = 2.0, radius = 16.0 }
+
+[[entity]]
+name = "light_amber"
+position = [8.0, 6.2, -10.0]
+light = { color = [2.10, 1.20, 0.45], intensity = 2.0, radius = 16.0 }
+
+[[entity]]
+name = "light_back"
+position = [0.0, 3.5, -13.5]
+light = { color = [0.85, 1.10, 1.70], intensity = 1.4, radius = 14.0 }
+
+[[entity]]
+name = "light_player"
+position = [0.0, 6.5, 3.0]
+light = { color = [1.20, 1.25, 1.45], intensity = 1.2, radius = 14.0 }
+
+[[entity]]
+name = "player_camera"
+position = [0.0, 1.65, 6.0]
+camera = { fov_deg = 75.0, active = true }

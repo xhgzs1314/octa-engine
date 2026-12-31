@@ -18,10 +18,16 @@ import sys
 
 MODULES = {
     "core": [
+        "src/core/cfg_doc.cpp",
         "src/core/config.cpp",
         "src/core/command.cpp",
         "src/core/frame_clock.cpp",
         "src/core/log.cpp",
+    ],
+    "config": [
+        "src/config/hot_reload.cpp",
+        "src/config/scene_layout.cpp",
+        "src/config/ui_layout.cpp",
     ],
     "ecs": [
         "src/ecs/ecs.cpp",
@@ -33,6 +39,7 @@ MODULES = {
         "src/platform/filesystem.cpp",
         "src/platform/file_lock.cpp",
         "src/platform/win32_window.cpp",
+        "src/platform/win32_font.cpp",
     ],
     "rhi": [
         "src/rhi/gl/gl_loader.cpp",
@@ -77,9 +84,13 @@ MODULES = {
     ],
     "editor": [
         "src/editor/editor.cpp",
+        "src/editor/font.cpp",
         "src/editor/prefab.cpp",
         "src/editor/ui.cpp",
         "src/editor/undo.cpp",
+    ],
+    "i18n": [
+        "src/i18n/localization.cpp",
     ],
     "app": [
         "src/app/engine.cpp",
@@ -143,9 +154,11 @@ DEPS = {
     "scene": ["core", "ecs", "platform", "rhi", "world", "resource"],
     "io": ["core", "platform", "resource", "scene"],
     "render": ["core", "platform", "rhi", "world", "resource", "scene", "script"],
-    "editor": ["core", "platform", "rhi", "world", "resource", "scene", "render"],
+    "editor": ["core", "platform", "rhi", "world", "resource", "scene", "render", "i18n"],
+    "i18n": ["core"],
+    "config": ["core", "platform", "resource", "scene", "io", "editor"],
     "app": ["core", "ecs", "platform", "rhi", "world", "resource", "script",
-            "scene", "io", "render", "editor", "security"],
+            "scene", "io", "render", "editor", "i18n", "security", "config"],
     "security": ["core", "platform"],
     "gameplay": ["core"],
     "net": ["core", "platform", "resource", "security", "gameplay"],

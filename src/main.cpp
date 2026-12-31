@@ -34,12 +34,13 @@ void print_usage()
     std::printf(
         "usage: octa [--frames N] [--script PATH] [--hot-reload] [--verify] [--self-test]\n"
         "            [--no-script] [--verify-engine] [--editor] [--cfg PATH] [--scene PATH]\n"
+        "            [--layout PATH] [--ui PATH] [--lang CODE]\n"
         "            [--assets DIR] [--log PATH] [--ogz PATH] [--cube-world PATH]\n"
         "            [--cube-demo] [--security-lab] [--help]\n"
         "  --frames N    render N frames then exit (0 = until window closed)\n"
         "  --security-lab  manual Cheat Engine testbed for security primitives\n"
         "  --script P    qot scene module path (default: <exe dir>\\scene_module.dll)\n"
-        "  --hot-reload  poll the scene module file and hot reload config/callback on change\n"
+        "  --hot-reload  poll cfg/scene/layout/ui files (and qot module) and hot reload on change\n"
         "  --verify      deterministic render/readback + RHI negative + feature checks\n"
         "                (with --no-script: skip qot checks and never load qot/bridge DLLs)\n"
         "  --verify-engine  standalone child-process check of Engine C++ graphics + commands\n"
@@ -48,6 +49,9 @@ void print_usage()
         "  --editor      with --no-script: draw editor UI overlay and handle editor shortcuts\n"
         "  --cfg P       load config file into ConfigRegistry (overrides qot config too)\n"
         "  --scene P     load .octascene file into Scene\n"
+        "  --layout P    load .octalayout declarative scene layout into Scene\n"
+        "  --ui P        load .ui declarative UI text/palette/layout\n"
+        "  --lang CODE   UI language code (en / zh, default: ui.language)\n"
         "  --assets DIR  asset root directory (default: <exe>/../assets or <exe>/assets)\n"
         "  --log P       write log to file\n"
         "  --ogz P       with --no-script: load Sauerbraten .ogz map (read-only) + built-in lightmaps\n"
@@ -236,7 +240,7 @@ bool run_cpp_demo(app::Engine &engine, i32 max_frames, bool editor_ui)
     editor::UiRenderer ui_renderer;
     editor::UiDrawList ui_draw;
     if (editor_ui) {
-        if (!engine.has_editor() || !ui_renderer.init(engine.device())) {
+        if (!engine.has_editor() || !ui_renderer.init(engine.device(), engine.font_desc())) {
             log(LogLevel::Error, "C++ demo: editor UI init failed");
             engine.shutdown();
             return false;
@@ -254,7 +258,9 @@ bool run_cpp_demo(app::Engine &engine, i32 max_frames, bool editor_ui)
             engine.editor().handle_shortcut(input);
         }
         const FrameClock::State st = clock.tick();
-        if (engine.resources().poll_changes()) {
+        if (engine.hot_reload_enabled()) {
+            engine.poll_hot_reload();
+        } else if (engine.resources().poll_changes()) {
             log(LogLevel::Info, "C++ demo: hot-reloaded changed resources");
         }
         const u32 w = engine.window().width();
@@ -271,6 +277,7 @@ bool run_cpp_demo(app::Engine &engine, i32 max_frames, bool editor_ui)
             ctx.mouse_down = input.mouse_down(0);
             ctx.mouse_pressed = input.mouse_pressed(0);
             ui_draw.clear();
+            ui_renderer.bind_font(ui_draw);
             engine.editor().build_ui(ctx, ui_draw, static_cast<f32>(w), static_cast<f32>(h));
             if (!ui_renderer.render(engine.device(), ui_draw, w, h)) {
                 log(LogLevel::Error, "C++ demo: editor UI render failed");
@@ -305,7 +312,8 @@ int main(int argc, char **argv)
     bool editor_ui = false;
     bool cube_demo = false;
     bool security_lab = false;
-    std::string script_path, cfg_path, scene_path, assets_dir, log_path, world_path;
+    std::string script_path, cfg_path, scene_path, layout_path, ui_path;
+    std::string assets_dir, log_path, world_path, lang;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--frames") == 0) {
             if (i + 1 >= argc) {
@@ -325,6 +333,9 @@ int main(int argc, char **argv)
         } else if (std::strcmp(argv[i], "--script") == 0 ||
                    std::strcmp(argv[i], "--cfg") == 0 ||
                    std::strcmp(argv[i], "--scene") == 0 ||
+                   std::strcmp(argv[i], "--layout") == 0 ||
+                   std::strcmp(argv[i], "--ui") == 0 ||
+                   std::strcmp(argv[i], "--lang") == 0 ||
                    std::strcmp(argv[i], "--assets") == 0 ||
                    std::strcmp(argv[i], "--log") == 0 ||
                    std::strcmp(argv[i], "--ogz") == 0 ||
@@ -339,6 +350,9 @@ int main(int argc, char **argv)
             if (arg == "--script") script_path = value;
             else if (arg == "--cfg") cfg_path = value;
             else if (arg == "--scene") scene_path = value;
+            else if (arg == "--layout") layout_path = value;
+            else if (arg == "--ui") ui_path = value;
+            else if (arg == "--lang") lang = value;
             else if (arg == "--assets") assets_dir = value;
             else if (arg == "--ogz" || arg == "--cube-world") world_path = value;
             else log_path = value;
@@ -414,10 +428,14 @@ int main(int argc, char **argv)
     desc.script_path = script_path;
     desc.cfg_path = cfg_path;
     desc.scene_path = scene_path;
+    desc.layout_path = layout_path;
+    desc.ui_path = ui_path;
     desc.assets_dir = assets_dir;
     desc.log_path = log_path;
     desc.world_path = world_path;
     desc.cube_demo = cube_demo;
+    desc.hot_reload = hot_reload;
+    desc.language = lang;
 
     if ((!world_path.empty() || cube_demo) && !no_script) {
         log(LogLevel::Error, "--ogz/--cube-demo require --no-script (C++ main API path)");
@@ -443,6 +461,7 @@ int main(int argc, char **argv)
     ConfigRegistry qot_config;
     CommandRegistry qot_commands;
     app::register_engine_cvars(qot_config);
+    if (!lang.empty()) qot_config.set_string("ui.language", lang.c_str());
     script::SceneConfig config;
     script::SceneRuntime runtime;
     runtime.bind_host(&qot_config, &qot_commands);

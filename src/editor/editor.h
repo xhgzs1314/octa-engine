@@ -10,6 +10,10 @@
 #include <string>
 #include <vector>
 
+namespace octa::i18n {
+class Localization;
+}
+
 namespace octa::editor {
 
 enum class EditorTool : u32 { Select = 0, Move = 1, Rotate = 2, Scale = 3 };
@@ -67,14 +71,17 @@ public:
 
     // 生成并处理 UI：工具栏（Select/Move/Rotate/Scale + Undo/Redo）、实体列表、属性面板
     void build_ui(UiContext &ui, UiDrawList &draw, f32 width, f32 height);
+    void set_localization(const i18n::Localization *loc) { loc_ = loc; }
 
     scene::Scene &scene() { return scene_; }
     const scene::Scene &scene() const { return scene_; }
 
 private:
     void commit(const char *label, SceneState &before);
+    std::string tr(const char *key, const char *fallback) const;
 
     scene::Scene &scene_;
+    const i18n::Localization *loc_ = nullptr;
     UndoStack undo_;
     scene::EntityId selected_ = scene::kInvalidEntity;
     EditorTool tool_ = EditorTool::Move;

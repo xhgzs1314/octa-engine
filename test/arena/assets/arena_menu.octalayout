@@ -1,0 +1,95 @@
+# OCTA RANGE — 菜单背景场景布局（热重载，无需重编译）
+[scene]
+name = "Menu"
+clear_color = [0.05, 0.08, 0.11, 1.0]
+camera_eye = [0.0, 2.6, 4.2]
+camera_target = [0.0, 2.9, -9.0]
+camera_fov_deg = 55.0
+
+[[entity]]
+name = "menu_floor"
+mesh = "cube"
+material = "mat_range_floor"
+position = [0.0, -0.5, -4.0]
+scale = [25.0, 1.0, 25.0]
+tint = [0.85, 0.90, 1.0, 1.0]
+
+[[entity]]
+name = "menu_back"
+mesh = "cube"
+material = "mat_range_wall"
+position = [0.0, 4.0, -12.5]
+scale = [25.0, 8.0, 1.0]
+tint = [0.75, 0.82, 0.96, 1.0]
+
+[[entity]]
+name = "menu_left"
+mesh = "cube"
+material = "mat_range_wall"
+position = [-12.5, 4.0, -4.0]
+scale = [1.0, 8.0, 25.0]
+tint = [0.78, 0.85, 0.98, 1.0]
+
+[[entity]]
+name = "menu_right"
+mesh = "cube"
+material = "mat_range_wall"
+position = [12.5, 4.0, -4.0]
+scale = [1.0, 8.0, 25.0]
+tint = [0.78, 0.85, 0.98, 1.0]
+
+[[entity]]
+name = "menu_stripe_a"
+mesh = "cube"
+material = "mat_range_glow"
+position = [0.0, 7.4, -9.0]
+scale = [20.0, 0.12, 0.25]
+tint = [0.20, 0.85, 1.0, 1.0]
+emissive = true
+emissive_scale = 2.0
+
+[[entity]]
+name = "menu_light_cyan"
+position = [-7.0, 5.5, -7.0]
+light = { color = [0.45, 1.55, 2.10], intensity = 2.0, radius = 16.0 }
+
+[[entity]]
+name = "menu_light_amber"
+position = [7.0, 5.5, -7.0]
+light = { color = [2.10, 1.20, 0.45], intensity = 2.0, radius = 16.0 }
+
+[[entity]]
+name = "menu_target_0"
+mesh = "target"
+position = [-10.5, 3.0, -9.0]
+scale = [1.25, 1.25, 1.25]
+slots = { target_face = "mat_target_red", target_rim = "mat_range_solid" }
+emissive = true
+emissive_scale = 1.9
+
+[[entity]]
+name = "menu_target_1"
+mesh = "target"
+position = [-7.5, 3.55, -9.0]
+scale = [1.25, 1.25, 1.25]
+slots = { target_face = "mat_target_gold", target_rim = "mat_range_solid" }
+emissive = true
+emissive_scale = 1.9
+
+[[entity]]
+name = "menu_target_2"
+mesh = "target"
+position = [7.5, 3.0, -9.0]
+scale = [1.25, 1.25, 1.25]
+slots = { target_face = "mat_target_cyan", target_rim = "mat_range_solid" }
+emissive = true
+emissive_scale = 1.9
+
+[[entity]]
+name = "menu_target_3"
+mesh = "target"
+position = [10.5, 3.55, -9.0]
+scale = [1.25, 1.25, 1.25]
+slots = { target_face = "mat_target_cyan", target_rim = "mat_range_solid" }
+emissive = true
+emissive_scale = 1.9

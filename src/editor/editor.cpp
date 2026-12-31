@@ -1,4 +1,5 @@
 #include "editor/editor.h"
+#include "i18n/localization.h"
 
 #include "core/log.h"
 
@@ -254,13 +255,21 @@ std::vector<scene::EntityId> Editor::spawn_prefab(const Prefab &prefab, const ve
     return ids;
 }
 
+std::string Editor::tr(const char *key, const char *fallback) const
+{
+    return loc_ ? loc_->tr(key, fallback) : fallback;
+}
+
 void Editor::build_ui(UiContext &ui, UiDrawList &draw, f32 width, f32 height)
 {
     if (width < 200.0f || height < 120.0f) return;
     // 顶部工具栏
     draw.panel({kToolbarX, kToolbarY, width - 24.0f, kToolbarH}, kPanelFill, kPanelBorder, 1.0f);
-    draw.text(kToolbarX + 12.0f, kToolbarY + 12.0f, "OCTA EDITOR", kTextColor, 1.6f);
+    const std::string title = tr("editor.title", "OCTA EDITOR");
+    draw.text(kToolbarX + 12.0f, kToolbarY + 12.0f, title.c_str(), kTextColor, 1.6f);
 
+    static const char *kToolKeys[4] = {"editor.tool.select", "editor.tool.move",
+                                       "editor.tool.rotate", "editor.tool.scale"};
     static const char *kToolLabels[4] = {"SELECT", "MOVE", "ROTATE", "SCALE"};
     for (u32 i = 0; i < 4; ++i) {
         const UiRect r = editor_tool_button_rect(i, width);
@@ -268,7 +277,8 @@ void Editor::build_ui(UiContext &ui, UiDrawList &draw, f32 width, f32 height)
         const bool active = static_cast<u32>(tool_) == i;
         const UiColor fill = active ? kButtonActive : (hovered ? kButtonHover : kButtonFill);
         draw.panel(r, fill, kPanelBorder, 1.0f);
-        draw.text(r.x + 8.0f, r.y + 10.0f, kToolLabels[i], kTextColor, 1.0f);
+        const std::string label = tr(kToolKeys[i], kToolLabels[i]);
+        draw.text(r.x + 8.0f, r.y + 10.0f, label.c_str(), kTextColor, 1.0f);
         if (ui.click(100u + i, r)) {
             tool_ = static_cast<EditorTool>(i);
         }
@@ -277,36 +287,43 @@ void Editor::build_ui(UiContext &ui, UiDrawList &draw, f32 width, f32 height)
     const UiRect undo_r = editor_undo_button_rect(width);
     const UiRect redo_r = editor_redo_button_rect(width);
     draw.panel(undo_r, ui.is_hovered(undo_r) ? kButtonHover : kButtonFill, kPanelBorder, 1.0f);
-    draw.text(undo_r.x + 14.0f, undo_r.y + 10.0f, "UNDO", can_undo() ? kTextColor : kDimText, 1.0f);
+    const std::string undo_label = tr("editor.undo", "UNDO");
+    draw.text(undo_r.x + 14.0f, undo_r.y + 10.0f, undo_label.c_str(),
+              can_undo() ? kTextColor : kDimText, 1.0f);
     if (ui.click(300, undo_r) && can_undo()) undo();
     draw.panel(redo_r, ui.is_hovered(redo_r) ? kButtonHover : kButtonFill, kPanelBorder, 1.0f);
-    draw.text(redo_r.x + 14.0f, redo_r.y + 10.0f, "REDO", can_redo() ? kTextColor : kDimText, 1.0f);
+    const std::string redo_label = tr("editor.redo", "REDO");
+    draw.text(redo_r.x + 14.0f, redo_r.y + 10.0f, redo_label.c_str(),
+              can_redo() ? kTextColor : kDimText, 1.0f);
     if (ui.click(301, redo_r) && can_redo()) redo();
 
     // 实体列表（以 const 视图读取组件，UI 绘制不得修改场景）
     const scene::Scene &cs = scene_;
     const UiRect ent_panel{kToolbarX, kEntitiesY, kEntitiesW, kEntitiesH};
     draw.panel(ent_panel, kPanelFill, kPanelBorder, 1.0f);
-    draw.text(ent_panel.x + 10.0f, ent_panel.y + 8.0f, "ENTITIES", kTextColor, 1.0f);
+    const std::string entities_label = tr("editor.entities", "ENTITIES");
+    draw.text(ent_panel.x + 10.0f, ent_panel.y + 8.0f, entities_label.c_str(), kTextColor, 1.0f);
     const auto ids = scene_.entities();
     const u32 visible = ids.size() < kMaxVisibleRows ? static_cast<u32>(ids.size())
                                                      : kMaxVisibleRows;
+    const std::string entity_fallback = tr("editor.entity", "ENTITY");
     for (u32 i = 0; i < visible; ++i) {
         const UiRect row = editor_entity_row_rect(i, width);
         const bool sel = ids[i] == selected_;
         const UiColor fill = sel ? kButtonActive : (ui.is_hovered(row) ? kButtonHover : kButtonFill);
         draw.rect(row.x, row.y, row.w, row.h, fill);
         const auto *name = cs.get_name(ids[i]);
-        char label[64];
+        char label[96];
         std::snprintf(label, sizeof(label), "%s%s", sel ? "*" : " ",
-                      name ? name->name.c_str() : "ENTITY");
+                      name ? name->name.c_str() : entity_fallback.c_str());
         draw.text(row.x + 6.0f, row.y + 6.0f, label, kTextColor, 1.0f);
         if (ui.click(200u + i, row)) {
             select(ids[i]);
         }
     }
     if (ids.empty()) {
-        draw.text(ent_panel.x + 10.0f, kRowStartY + 6.0f, "EMPTY", kDimText, 1.0f);
+        const std::string empty_label = tr("editor.empty", "EMPTY");
+        draw.text(ent_panel.x + 10.0f, kRowStartY + 6.0f, empty_label.c_str(), kDimText, 1.0f);
     }
 
     // 属性面板
@@ -314,46 +331,56 @@ void Editor::build_ui(UiContext &ui, UiDrawList &draw, f32 width, f32 height)
     if (insp_w > 120.0f) {
         const UiRect insp{kInspectorX, kInspectorY, insp_w, kInspectorH};
         draw.panel(insp, kPanelFill, kPanelBorder, 1.0f);
-        draw.text(insp.x + 10.0f, insp.y + 8.0f, "INSPECTOR", kTextColor, 1.0f);
+        const std::string inspector_label = tr("editor.inspector", "INSPECTOR");
+        draw.text(insp.x + 10.0f, insp.y + 8.0f, inspector_label.c_str(), kTextColor, 1.0f);
         f32 ty = insp.y + 32.0f;
         if (has_selection()) {
             if (const auto *n = cs.get_name(selected_)) {
-                char buf[96];
-                std::snprintf(buf, sizeof(buf), "NAME: %s", n->name.c_str());
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), tr("editor.name_fmt", "NAME: %s").c_str(),
+                              n->name.c_str());
                 draw.text(insp.x + 10.0f, ty, buf, kTextColor, 1.0f);
                 ty += 16.0f;
             }
             if (const auto *t = cs.get_transform(selected_)) {
-                char buf[128];
-                std::snprintf(buf, sizeof(buf), "POS: %.2f %.2f %.2f", t->position.x,
-                              t->position.y, t->position.z);
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), tr("editor.pos_fmt", "POS: %.2f %.2f %.2f").c_str(),
+                              t->position.x, t->position.y, t->position.z);
                 draw.text(insp.x + 10.0f, ty, buf, kTextColor, 1.0f);
                 ty += 16.0f;
-                std::snprintf(buf, sizeof(buf), "ROT: %.1f %.1f %.1f", t->rotation_deg.x,
-                              t->rotation_deg.y, t->rotation_deg.z);
+                std::snprintf(buf, sizeof(buf), tr("editor.rot_fmt", "ROT: %.1f %.1f %.1f").c_str(),
+                              t->rotation_deg.x, t->rotation_deg.y, t->rotation_deg.z);
                 draw.text(insp.x + 10.0f, ty, buf, kTextColor, 1.0f);
                 ty += 16.0f;
             }
             if (const auto *mr = cs.get_mesh_renderer(selected_)) {
-                char buf[128];
-                std::snprintf(buf, sizeof(buf), "MESH: %s", mr->mesh_name.c_str());
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), tr("editor.mesh_fmt", "MESH: %s").c_str(),
+                              mr->mesh_name.c_str());
                 draw.text(insp.x + 10.0f, ty, buf, kTextColor, 1.0f);
                 ty += 16.0f;
             }
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), "ID: %u PARENT: %u", static_cast<unsigned>(selected_),
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), tr("editor.id_fmt", "ID: %u PARENT: %u").c_str(),
+                          static_cast<unsigned>(selected_),
                           static_cast<unsigned>(scene_.world().parent_of(selected_)));
             draw.text(insp.x + 10.0f, ty, buf, kDimText, 1.0f);
         } else {
-            draw.text(insp.x + 10.0f, ty, "NO SELECTION", kDimText, 1.0f);
+            const std::string none_label = tr("editor.no_selection", "NO SELECTION");
+            draw.text(insp.x + 10.0f, ty, none_label.c_str(), kDimText, 1.0f);
         }
     }
 
     // 底部状态栏
-    char status[128];
-    std::snprintf(status, sizeof(status), "TOOL=%s ENT=%u SEL=%s UNDO=%u REDO=%u", tool_name(),
-                  static_cast<unsigned>(scene_.entity_count()),
-                  has_selection() ? "YES" : "NO", undo_.undo_count(), undo_.redo_count());
+    const std::string tool_label = tr(kToolKeys[static_cast<u32>(tool_)], tool_name());
+    const std::string yes_label = tr("editor.yes", "YES");
+    const std::string no_label = tr("editor.no", "NO");
+    char status[192];
+    std::snprintf(status, sizeof(status),
+                  tr("editor.status_fmt", "TOOL=%s ENT=%u SEL=%s UNDO=%u REDO=%u").c_str(),
+                  tool_label.c_str(), static_cast<unsigned>(scene_.entity_count()),
+                  (has_selection() ? yes_label : no_label).c_str(),
+                  undo_.undo_count(), undo_.redo_count());
     draw.text(16.0f, height - 22.0f, status, kTextColor, 1.0f);
 }
 

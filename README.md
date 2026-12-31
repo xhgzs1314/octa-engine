@@ -15,12 +15,14 @@
 mingw32-make clean && mingw32-make -j4
 ```
 
+qot 工具链为可选项：未部署 qot 时使用 `mingw32-make -j4 OCTA_WITH_QOT=0 all`（跳过 qot 脚本模块产物，`OCTA_WITH_QOT` 默认为 1）。按需编译模块静态库：`mingw32-make -j4 OCTA_MODULES=core,platform,rhi`（依赖闭包自动补齐；也可用 `OCTA_DISABLE=<模块列表>` 排除）。
+
 产物：
 
 | 产物 | 说明 |
 | --- | --- |
 | `build/libocta.a` | 全模块聚合静态库（配置/命令/帧时钟、完整 ECS、VFS/图像/OBJ/资源注册表、BIH/视锥/CubeWorld/PVS/光照烘焙/渐进遮挡、Scene/SceneManager/Renderer/DeferredRenderer、编辑器/undo/prefab/UI、.octascene、安全与防作弊原语、Win32/GL 后端） |
-| `build/libocta_<mod>.a` | 21 个按模块拆分的静态库（`core/ecs/platform/rhi/world/resource/script/scene/io/render/editor/security/gameplay/net/texcodec/audio/parse/video/particle/app/verify`），供按需链接 |
+| `build/libocta_<mod>.a` | 23 个按模块拆分的静态库（`core/ecs/platform/rhi/world/resource/script/scene/io/render/editor/i18n/security/gameplay/net/texcodec/audio/parse/video/particle/config/app/verify`），供按需链接 |
 | `bin/octa.exe` | 主程序（C++ 主路径 + 可选 qot 次选，含 `--security-lab` 手动试验台） |
 | `bin/octa_cpp_demo.exe` | 纯 C++ API 示例，完全不加载 qot/桥 DLL |
 | `bin/octa_minimal.exe` | 最小模块示例，仅链接 `core+platform+rhi` |
@@ -33,6 +35,8 @@ mingw32-make clean && mingw32-make -j4
 | `bin/platform_test.exe` | 平台强化独立测试（`mingw32-make platform-test` 仅编 7 源，不进入 `all`、不依赖 `verify`/聚合库） |
 | `bin/audio_test.exe` | 音频子模块独立测试（`mingw32-make audio-test` 仅编 3 源，不进入 `all`、不依赖 `verify`/聚合库） |
 | `bin/parse_test.exe` | 词法/语法原语独立测试（`mingw32-make parse-test` 仅编 3 源，不进入 `all`、不依赖 `verify`/聚合库） |
+| `bin/config_test.exe` | 声明式配置/热重载/场景与 UI 布局独立测试（`mingw32-make config-test` 仅编 36 源，不进入 `all`、不依赖 `verify`/聚合库） |
+| `bin/i18n_test.exe` | 多语言与中文渲染独立测试（`mingw32-make i18n-test` 仅编 13 源，不进入 `all`、不依赖 `verify`/聚合库） |
 | `bin/octa_bridge.dll` | qot 宿主桥 C ABI 动态库 |
 | `bin/scene_module.dll` / `bin/scene_module_alt.dll` | qot 场景脚本模块（主配置与热重载 ALT 配置） |
 
@@ -41,7 +45,7 @@ mingw32-make clean && mingw32-make -j4
 按需只编译用到的模块及其传递依赖，模块表与依赖 DAG 单一事实源在 `tools/octa_modules.py`（生成 `build/modules.mk` 与 `build/config.mk`，请勿手改生成文件）：
 
 ```
-mingw32-make modules                                   # 列出 21 个模块与依赖
+mingw32-make modules                                   # 列出 23 个模块与依赖
 mingw32-make OCTA_MODULES=core,platform,rhi            # 只编译这 3 个模块（自动闭包）
 mingw32-make OCTA_DISABLE=editor,app,verify            # 排除指定模块及其依赖者
 mingw32-make config OCTA_MODULES=core,platform,rhi     # 落盘 build/config.mk 作为默认配置
@@ -56,6 +60,8 @@ mingw32-make audio-test                                # 独立编译音频子�
 mingw32-make parse-test                                # 独立编译词法/语法原语测试（见下）
 mingw32-make video-test                                # 独立编译视频帧源原语测试（见下）
 mingw32-make particle-test                             # 独立编译粒子原语与效果测试（见下）
+mingw32-make config-test                               # 独立编译声明式配置与热重载测试（见下）
+mingw32-make i18n-test                                 # 独立编译多语言与中文渲染测试（见下）
 mingw32-make OCTA_SHADOW_AUTO=1 -j4                    # 可选：全 TU 零源码改动自动插桩构建
 mingw32-make clean-all                                 # 额外清理 build/config.mk 与 build/modules.mk
 ```
@@ -119,8 +125,9 @@ engine.rebuild_world_lighting({{{0.0f, 0.0f, 0.0f}, {3.0f, 16.0f, 16.0f}}});  //
 
 ```
 octa [--frames N] [--script PATH] [--hot-reload] [--verify] [--self-test] [--verify-engine]
-     [--no-script] [--editor] [--cfg PATH] [--scene PATH] [--assets DIR] [--log PATH]
-     [--ogz PATH | --cube-world PATH] [--cube-demo] [--security-lab] [--help]
+     [--no-script] [--editor] [--cfg PATH] [--scene PATH] [--layout PATH] [--ui PATH]
+     [--assets DIR] [--log PATH] [--ogz PATH | --cube-world PATH] [--cube-demo]
+     [--security-lab] [--help]
 octa_cpp_demo [--frames N] [--scene PATH] [--cfg PATH] [--assets DIR] [--help]
 octa_minimal [--frames N] [--help]
 ```
@@ -135,7 +142,9 @@ octa_minimal [--frames N] [--help]
 | `--assets DIR` | 资源根目录（默认 `<exe>/../assets` 或 `<exe>/assets`，与 cwd 无关；`--verify` 同样生效） |
 | `--log PATH` | 同步写入日志文件（1000 行环形缓冲） |
 | `--script PATH` | qot 脚本模块路径（默认 `<exe>/scene_module.dll`） |
-| `--hot-reload` | 节流轮询源模块文件指纹，变化时重载配置与逐帧回调 |
+| `--hot-reload` | 节流轮询 cfg / `.octascene` / `.octalayout` / `.ui`（及 qot 源模块）指纹，变化即热重载，失败回滚旧状态 |
+| `--layout PATH` | 加载 `.octalayout` 声明式场景布局（与 `--hot-reload` 配合可改文件即生效） |
+| `--ui PATH` | 加载 `.ui` 声明式 UI 文案/配色/布局 |
 | `--verify` | 确定性渲染回读 + RHI 负例 + 资源/BIH/场景/格式/引擎全量校验；配合 `--no-script` 时不加载 qot/桥 DLL，仅跑 C++/GL 断言 |
 | `--verify-engine` | 独立进程内 C++ 图形 + 场景/实体/编辑器/预制体命令成功路径校验（`--verify` 会自动拉起并检查） |
 | `--self-test` | 纯 CPU 数学/配置/命令/帧时钟/BIH/视锥/输入断言，不创建窗口 |
@@ -147,7 +156,8 @@ octa_minimal [--frames N] [--help]
 
 | 目录 | 职责 |
 | --- | --- |
-| `src/core/` | 类型、日志（文件+环形缓冲）、数学（`vec2/3/4`、`Aabb`、`Ray`、`Plane`、`mat4::invert`、射线求交、量化向量）、`ConfigRegistry`、`CommandRegistry`、`FrameClock`、`InputState` |
+| `src/core/` | 类型、日志（文件+环形缓冲）、数学（`vec2/3/4`、`Aabb`、`Ray`、`Plane`、`mat4::invert`、射线求交、量化向量）、`CfgDoc`（TOML 风格配置文档/事务提交）、`ConfigRegistry`、`CommandRegistry`、`FrameClock`、`InputState` |
+| `src/config/` | 声明式配置与热重载：`HotReloadManager`（内容指纹轮询、`@include` 依赖、原子回滚）、`SceneLayout`（`.octalayout` 场景布局/原子替换/文本导出）、`UiLayout`（`.ui` 文案/配色/锚点布局） |
 | `src/platform/` | 可插拔 `WindowBackend` 接口 + 默认 Win32/WGL 实现、系统/CPU 信息（CPUID 品牌/核心/SIMD/内存/OS）、`SteadyClock` 单调计时、路径规范化与相对路径、`DirectoryIterator` 目录枚举、`FileWatcher` 变化轮询、`run_process` 同步与 `AsyncProcess` 非阻塞子进程、路径/临时文件/默认资源根工具 |
 | `src/rhi/` / `src/rhi/gl/` | 后端无关 RHI 接口与 GL 3.3 Core 实现（buffer/纹理/采样器/FBO/**MRT 最多 4 颜色附件**/**Depth24 可采样深度纹理附件与深度专用目标**/MSAA/UBO/instancing/像素回读/索引偏移绘制/**缓冲回读 `read_buffer`**/**Transform Feedback（捕获 varying + begin/end + 光栅化丢弃）**/**点精灵（`point_size_from_shader`/`max_point_size`）**/**混合模式 BlendMode**/**遮挡查询**/**GPU 计时查询（阻塞 + 非阻塞结果）**/**RGTC1/RGTC2 与 BC1_RGB/BC3_RGBA/BC7_RGBA/ASTC_4x4_RGBA 压缩纹理上传（glCompressedTexImage2D，按扩展能力查询，默认不支持时明确拒绝；`TextureDesc::cpu_decode` 可显式提供 CPU 解码回退为 RGBA8）**/`supports_texture_format` 原生能力查询） |
 | `src/ecs/` | 完整 ECS：代际实体、类型化组件池（稳定指针/多组件查询 `each<Ts...>`/`entities_with`）、组件类型注册表、系统调度（优先级/启用/运行计数）、父子层级（防环/子索引）、事件订阅发送 |
@@ -172,9 +182,43 @@ octa_minimal [--frames N] [--help]
 
 ## 配置与命令（单一事实源）
 
-`ConfigRegistry` 注册 int/float/string/bool 变量，支持 min/max 钳制、ReadOnly、Persist 持久化窗口（`write_cfg`/`exec_cfg`）、Override 栈与 `on_change`。主要 cvar：`window.*`、`clear.*`、`camera.*`、`cube.speed`、`texture.cells`、`render.{width,height,msaa,deferred,shadows}`、`render.cube_{pvs,occlusion,direction_maps,bounce_passes}`、`render.instance_max_distance`（0=不限）、`post.{vignette,bloom,threshold,exposure,tonemap}`、`frame.{vignette,cube_speed_mult}`（逐帧覆盖，不落盘）、只读 `engine.version`。
+`ConfigRegistry` 注册 int/float/string/bool 变量，支持 min/max 钳制、ReadOnly、Persist 持久化窗口（`write_cfg`/`exec_cfg`）、Override 栈、`on_change`、`register_dynamic`（游戏自有键免改引擎源码）、`reset_to_default`/`reset_all` 与两阶段事务提交（`apply_doc`/`exec_cfg_text`，失败不改任何旧值也不触发回调）。主要 cvar：`window.*`、`clear.*`、`camera.*`、`cube.speed`、`texture.cells`、`render.{width,height,msaa,deferred,shadows,shadow_size,normal_maps}`、`render.cube_{pvs,occlusion,direction_maps,bounce_passes}`、`render.instance_max_distance`（0=不限）、`post.{vignette,bloom,threshold,exposure,tonemap}`、`frame.{vignette,cube_speed_mult}`（逐帧覆盖，不落盘）、`hot_reload.interval`、`resource.auto_poll`、只读 `engine.version`。
 
-`CommandRegistry` 仅暴露白名单命令：`quit`、`echo`、`help`、`config.write`、`config.reload`、`scene.load`、`scene.save`、`scene.create/switch/destroy/list`（多场景）、`texture.reload`、`script.reload`、`entity.create/destroy/move/select`、`editor.undo/redo`、`prefab.save/spawn`、`world.load`（加载 `.ogz`）、`world.bake`（全量图集烘焙）、`world.pvs`（重算 PVS）、`world.dirty x0 y0 z0 x1 y1 z1`（局部增量重烘焙，需图形/场景初始化）。签名 `i/f/s/b/v`、引号/转义分词、参数校验；不做 alias/字节码 VM。
+`CommandRegistry` 仅暴露白名单命令：`quit`、`echo`、`help`、`config.write`、`config.reload [path]`、`scene.load`、`scene.save`、`scene.reload [path]`、`layout.load/save/reload [path]`、`ui.load/reload [path]`、`scene.create/switch/destroy/list`（多场景）、`texture.reload`、`script.reload`、`entity.create/destroy/move/select`、`editor.undo/redo`、`prefab.save/spawn`、`world.load`（加载 `.ogz`）、`world.bake`（全量图集烘焙）、`world.pvs`（重算 PVS）、`world.dirty x0 y0 z0 x1 y1 z1`（局部增量重烘焙，需图形/场景初始化）。签名 `i/f/s/b/v`、引号/转义分词、参数校验；不做 alias/字节码 VM。
+
+## 声明式配置与热重载
+
+场景布局、UI 文案与游戏调优均可用人类可编辑文本表达，改动文件即热重载，无需重新编译。配置文件支持 `[section]`、`[[array_table]]`、`key = value`、行内表 `{...}`、数组 `[...]`、`#`/`//` 注释、引号转义、bool/int/float/string/vec2/vec3/vec4/十六进制颜色、点号路径、`@include "file"`（相对路径、循环与深度保护）并兼容旧 `key value` 行；`CfgDoc::apply_to` 两阶段提交，任一未知键或越界值都会拒绝并保留旧值。
+
+- `.octalayout`：`[scene]` 相机/清屏色、`[[material]]` VSlot、`[[texture]]`/`[[mesh]]` 预加载、`[[entity]]` 名称/网格/变换/材质覆盖/颜色/自发光/相机/点光/动画/父子/instances 实例组。
+- `.ui`：`[ui.palette]` 配色、`[ui.text]` 文案模板、`[[ui.label]]`/`[[ui.button]]`/`[[ui.panel]]` 布局（支持 `anchor = left/center/right`、`stretch_width`）。
+- `HotReloadManager`：按内容指纹（FNV-1a + 长度）节流轮询主文件与 `@include` 依赖，解析或应用失败自动保留上一份有效内容；可覆盖指纹、加载与应用回调，`parse_doc = false` 时支持二进制文件（如 `.octascene`）。
+- `Engine`：`--cfg`/`--scene`/`--layout`/`--ui` 与 `--hot-reload` 直接接入上述服务；`Engine::poll_hot_reload(now)`、`Engine::watch_config/watch_scene/watch_layout/watch_ui`、`Engine::load_layout/save_layout/load_ui` 及对应命令由 C++ 调用。
+
+```cpp
+octa::ConfigRegistry cfg;
+octa::CfgDoc doc;
+doc.load_file("game.cfg");
+doc.apply_to(cfg, true);                 // 允许自动注册游戏自有键，失败不改旧值
+
+octa::config::HotReloadManager hot(0.12);
+hot.add_file("game.cfg", octa::config::make_config_hooks(cfg, true, true));
+hot.poll(clock_now_sec);
+
+octa::config::SceneLayout layout;
+layout.load("arena.octalayout", &engine.resources());
+layout.apply(engine.scene(), engine.scene_meta());
+hot.add_file("arena.octalayout", layout.make_hooks(engine.scene(), engine.scene_meta(),
+                                                   &engine.resources()));
+std::string text = octa::config::SceneLayout::dump_scene(engine.scene(), engine.scene_meta());
+
+octa::config::UiLayout ui;
+ui.load("arena.ui");
+ui.emit(ui_draw, "menu.", static_cast<f32>(width));
+std::string clicked = ui.hit_button(input, "menu.", static_cast<f32>(width));
+```
+
+验证与主线分离：`test/arena/bin/octa_range.exe --verify-config` 在临时副本上自动验证布局/配置/UI 热重载、坏文件回滚与 `@include` 依赖更新；独立测试 `mingw32-make config-test && bin\config_test.exe` 覆盖文档解析/诊断/事务/依赖/场景与 UI 布局。
 
 ## qot 次选接口
 
@@ -427,12 +471,47 @@ bin\particle_test.exe --out-dir build\particle_out   # 可选输出目录（默�
 
 `test/particle_test.cpp` 仅编 9 源（测试 + `src/particle/*.cpp` + `src/rhi/gl/{gl_device,gl_loader}.cpp` + `src/platform/win32_window.cpp` + `src/core/log.cpp`，链接 `-lopengl32 -lgdi32 -luser32`）；覆盖粒子池容量与代际句柄/坏参数拒绝、发射器 9 种形状与速率/爆发/池满挂起补发、固定子步模拟与力场/阻尼/碰撞（平面/球外/球内/盒外/盒内/组合）、全部钩子覆盖、实例构建插值/排序/剔除/统计、效果序列化往返与损坏拒绝，以及真实 GL 离屏 FBO 渲染的像素与统计验证（软圆衰减/对称/混合排序/剔除/纹理/自定义渲染回调/4 种混合模式/受光/阴影/设备先关闭后渲染器析构安全/坏参数拒绝），另覆盖 GPU 粒子（Transform Feedback 模拟与 CPU 逐字段对照：重力/阻尼/最大速度/力场/子步上限、到期冻结、upload/upload_range/回读/`readback_to_pool`、点精灵状态缓冲直接渲染的尺寸/距离/寿命淡出/颜色/纹理/4 混合模式/坏参数、`ParticleRenderer` 点精灵路径与 billboard 覆盖一致性），并输出单粒子、喷泉、火焰、烟花、烟雾与 `gpu_points.ppm` 效果图到 `build/particle_test/*.ppm`；不进入 `all`、不跑全量/回归、不链接 `build/libocta.a`、不写入 `build/obj`。
 
+## 多语言与中文支持
+
+引擎 UI 从 5×7 ASCII 位图升级为 UTF-8 动态字形图集，支持中文等任意 Unicode 文本；本地化与字形来源均为可覆盖原语，不封装封闭管理器：
+
+- `src/core/utf8.h`：`utf8_decode`/`utf8_valid`/`utf8_codepoint_count`/`utf8_encode`，非法序列拒绝或替换为 U+FFFD。
+- `src/platform/font.h` + `src/platform/win32_font.cpp`：`FontRasterizer` 抽象与 `create_font_rasterizer(family)` 工厂，Win32 GDI `GetGlyphOutlineW(GGO_GRAY8_BITMAP)` 从系统中文字体光栅化灰度字形/ bearings/advance，自动探测支持中文的字体（非 BMP 走 UTF-16 代理对 TextOutW 路径）。
+- `src/editor/font.h/.cpp`：`GlyphProvider` 可覆盖钩子（默认平台字体 + 内置 5×7 ASCII 兜底）、`UiFont` 动态 RGBA8 图集（按码点懒加载、缓存、自动扩容，保留实心白块供 `UiDrawList::rect`）、`UiDrawList::font` 与 `text_width`、`UiRenderer::init(device, UiFontDesc)`/`bind_font(draw)`；未绑定 `font` 时保持原 5×7 ASCII 行为。
+- `src/i18n/localization.h/.cpp`（仅依赖 `core`）：`Localization` 支持内置英/中核心词条、UTF-8 `.octalang` 语言包（TOML 风格 `[strings]`，位于 `<assets>/lang/`）、回退链（`zh-CN`→`zh`→`en`）、`tr`/`tr_fmt`/`set_language`/`load_pack`/`load_dir`/`reload`、`LocalizationHooks` 可覆盖加载与缺失策略；`UiLayout::set_text_resolver` 与 `Editor::set_localization` 为文案入口。
+- 运行期控制：cvar `ui.language`（默认 `en`）、`ui.font_size`（默认 `10`）、`ui.font_family`（空=自动探测）；命令 `locale.set <code>` / `locale.list`；CLI `--lang en|zh`。`assets/lang/{en,zh}.octalang` 提供编辑器与靶场界面文案。
+
+```cpp
+octa::i18n::Localization loc;
+loc.load_dir("assets/lang");
+loc.set_language("zh");
+octa::editor::UiRenderer ui;
+ui.init(device, {12.0f, ""});
+octa::editor::UiDrawList draw;
+ui.bind_font(draw);
+draw.text(16.0f, 16.0f, loc.tr("editor.title", "OCTA EDITOR").c_str(),
+          {1.0f, 1.0f, 1.0f, 1.0f}, 1.0f);
+ui.render(device, draw, width, height);
+```
+
+## 开发者平台（dev/）
+
+一站式本地开发平台（Python Flask + 原生前端，`pip install -r dev/requirements.txt` 后 `python dev/run.py` 访问 `http://127.0.0.1:8642`）：
+
+- **控制台**：正在维护的项目数量、环境就绪摘要、引擎状态、当前/最近构建。
+- **关于环境**：Python / g++ / mingw32-make / 引擎源码 / 产物 / build 目录 / qot 工具链检测，缺失项给配置引导（不含下载）；引擎与 qot 路径设置。
+- **引擎管理**：概览、模块一览（`tools/octa_modules.py --list`）、`bin/` 产物清单。
+- **编译排线**：Makefile 目标或自定义命令后台构建、实时增量日志、停止、构建历史与日志落盘。
+- **项目管理（轻）**：注册/扫描/运行/构建/编辑/删除本地项目。
+
+独立自测：`python dev/selftest.py`；HTTP 全 API 真实验证：`python dev/verify_http.py`。
+
 ## 验证
 
 - `--self-test`：115 项 PASS 断言（数学/输入/轨道相机/配置/命令/帧时钟/日志/随机 BIH 与视锥/骨骼动画/dual-quat/CubeWorld/lightmap/PVS 视线格与保守体素束/动态遮挡/增量烘焙/方向图/多反弹/完整 ECS 组件池/多组件查询/系统调度/父子层级与防环/事件、`create_entity_reserved` free-list 一致性、Engine 共享 cvar/SceneConfig helper、prefab v2 编解码与损坏拒绝、UI 绘制列表/字体图集/命中测试、undo 栈标签与深度）。
 - `--verify`（qot 模式）：297 项断言；`--no-script --verify`：283 项断言（不加载 qot/桥 DLL，跳过 qot 回调/热重载专属用例）；两者在任意 cwd 下均可通过。覆盖渲染/RHI 负例、RHI 混合模式（Alpha/Additive/Premultiplied/Multiply 像素回读）、RHI 缓冲回读/Transform Feedback/点精灵（gl_PointSize 尺寸与 gl_PointCoord 像素回读）、资源/BIH/场景/格式、Engine 命令成功路径（`--verify-engine` 子进程）、`.octascene`/`.octaprefab` v2 与 v1 兼容、PVS/光照烘焙/渐进遮挡、实例组渲染（`build_instance_batches` 分段/视锥与距离剔除/逐实例 tint 与 emissive、forward `draw_indexed_instanced` 逐实例 tint 像素回读、>4096 实例分块、deferred G-buffer 实例覆盖与实例法线贴图）、GPU 计时、压缩纹理扩展能力查询（BC7/ASTC 不支持时明确拒绝、支持时原生上传采样；显式 CPU 解码回调回退上传采样）、qot 绑定与 `--cfg` 覆盖、进程工具与资源根。
 - `--verify-engine`：独立进程 38 项断言（Engine C++ 初始化/图形/资源/多场景与按场景 Editor undo/场景渲染与 legacy 切换/延迟路径/CLI scene save+load/prefab save+spawn/config.write/cube 世界 forward+deferred 与 `world.pvs`/`world.bake`/`world.dirty`）。
-- 独立测试目标（均不进入 `all`、不跑全量/回归、不链接 `build/libocta.a`、不写入 `build/obj`）：`security-test`（金币篡改最小实测）、`gameplay-test`、`net-test`、`texcodec-test`、`platform-test`、`audio-test`、`parse-test`、`video-test`、`particle-test`。
+- 独立测试目标（均不进入 `all`、不跑全量/回归、不链接 `build/libocta.a`、不写入 `build/obj`）：`security-test`（金币篡改最小实测）、`gameplay-test`、`net-test`、`texcodec-test`、`platform-test`、`audio-test`、`parse-test`、`video-test`、`particle-test`、`config-test`（105 项：文档解析/诊断/序列化、事务与动态键、热重载与依赖、场景/UI 布局）、`i18n-test`（42 项：UTF-8 解码/非法序列、语言包/回退链/切换/重载/钩子、UiLayout 文案解析与重载保持、GDI 中英文字形光栅化、UiFont 缓存/扩容/空格透明/白块、中文 UTF-8 字形数与宽度、离屏 GL 中文像素断言）。打靶游戏 `test/arena` 端到端验证：`cd test/arena && mingw32-make && bin\octa_range.exe --verify-config`（18 项配置/布局/UI 热重载与回滚验证）。
 
 ## 进一步防护（引导）
 

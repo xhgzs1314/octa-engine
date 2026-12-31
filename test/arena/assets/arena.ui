@@ -1,0 +1,298 @@
+# OCTA RANGE — UI 文案 / 配色 / 布局（热重载，无需重编译）
+[ui.palette]
+white = [0.94, 0.97, 1.0, 1.0]
+cyan = [0.28, 0.88, 1.0, 1.0]
+amber = [1.0, 0.74, 0.25, 1.0]
+red = [1.0, 0.30, 0.30, 1.0]
+dim = [0.55, 0.66, 0.78, 1.0]
+dim_menu = [0.58, 0.70, 0.82, 1.0]
+hud_bar = [0.02, 0.04, 0.08, 0.62]
+hud_line = [0.20, 0.55, 0.72, 0.55]
+panel_fill = [0.02, 0.06, 0.12, 0.94]
+panel_border = [0.25, 0.62, 0.80, 0.95]
+pause_border = [0.95, 0.68, 0.24, 0.95]
+overlay = [0.01, 0.03, 0.07, 0.55]
+overlay_about = [0.01, 0.03, 0.07, 0.72]
+overlay_pause = [0.01, 0.03, 0.07, 0.68]
+overlay_finish = [0.01, 0.02, 0.05, 0.72]
+btn_fill = [0.05, 0.10, 0.18, 0.90]
+btn_border = [0.24, 0.62, 0.80, 0.90]
+btn_hover = [0.16, 0.50, 0.68, 0.95]
+btn_hover_accent = [0.98, 0.72, 0.22, 0.95]
+btn_hover_border = [1.0, 0.95, 0.80, 1.0]
+btn_text = [0.90, 0.96, 1.0, 1.0]
+btn_hover_text = [0.04, 0.07, 0.12, 1.0]
+cross = [0.85, 0.95, 1.0, 0.85]
+ammo_empty = [0.18, 0.22, 0.28, 0.9]
+
+[ui.text]
+menu.title = "OCTA RANGE"
+menu.subtitle = "3D TARGET PRACTICE"
+menu.record_fmt = "BEST SCORE %05d"
+menu.acc_fmt = "ACCURACY %.0f%%  (%d/%d)"
+menu.hint = "ESC PAUSES IN RANGE"
+menu.btn_start = "开始练习"
+menu.btn_about = "关于"
+menu.btn_quit = "退出游戏"
+about.title = "ABOUT"
+about.line1 = "BUILT WITH OCTAENGINE C++17 / OPENGL 3.3 CORE"
+about.line2 = "DEFERRED RENDERING / SHADOWS / POINT LIGHTS"
+about.line3 = "BIH RAYCAST / PARTICLES / SYNTH AUDIO / 2D UI"
+about.line4 = "MARK23 PISTOL CC0 (GITEE) + PROCEDURAL TARGETS"
+about.controls1 = "WASD MOVE  SHIFT RUN  SPACE JUMP"
+about.controls2 = "LMB FIRE  R RELOAD  F1 DEFERRED  F2 SHADOWS"
+about.controls3 = "ESC PAUSE / RESUME"
+about.scoring = "CYAN +10   GOLD +25   AVOID RED -15"
+about.btn_back = "BACK"
+pause.title = "PAUSED"
+pause.score_fmt = "SCORE %05d"
+pause.hits_fmt = "HITS %d/%d  %.0f%%"
+pause.hint = "ESC TO RESUME"
+pause.btn_menu = "MAIN MENU"
+pause.btn_quit = "QUIT GAME"
+hud.time_fmt = "TIME %02d"
+hud.score_fmt = "SCORE %05d"
+hud.combo_fmt = "COMBO X%d"
+hud.hits_fmt = "HITS %d/%d  %.0f%%  BEST X%d"
+hud.ammo_fmt = "AMMO %02d/%02d"
+hud.reloading = "RELOADING..."
+hud.help = "WASD MOVE  SHIFT RUN  SPACE JUMP  LMB FIRE  R RELOAD  F1 DEFERRED  F2 SHADOWS  ESC EXIT"
+hud.gpu_fmt = "GPU %.2fMS  %s"
+hud.finish = "TIME UP"
+hud.final_fmt = "FINAL SCORE %05d"
+hud.finish_acc_fmt = "ACCURACY %.0f%%  BEST COMBO X%d"
+hud.restart_hint = "R RESTART  ESC MENU"
+
+[[ui.panel]]
+id = "menu.record"
+anchor = "center"
+x = -210.0
+y = 122.0
+w = 420.0
+h = 76.0
+fill = "panel_fill"
+border = "panel_border"
+border_px = 2.0
+
+[[ui.panel]]
+id = "about.panel"
+anchor = "center"
+x = -300.0
+y = 60.0
+w = 600.0
+h = 400.0
+fill = "panel_fill"
+border = "panel_border"
+border_px = 2.0
+
+[[ui.panel]]
+id = "pause.panel"
+anchor = "center"
+x = -220.0
+y = 96.0
+w = 440.0
+h = 348.0
+fill = "panel_fill"
+border = "pause_border"
+border_px = 2.0
+
+[[ui.panel]]
+id = "hud.topbar"
+x = 0.0
+y = 0.0
+w = 1280.0
+h = 52.0
+stretch_width = true
+fill = "hud_bar"
+
+[[ui.panel]]
+id = "hud.bottombar"
+x = 0.0
+y = 658.0
+w = 1280.0
+h = 62.0
+stretch_width = true
+fill = "hud_bar"
+
+[[ui.label]]
+id = "menu.title"
+anchor = "center"
+x = -155.0
+y = 42.0
+scale = 5.0
+color = "cyan"
+text_key = "menu.title"
+
+[[ui.label]]
+id = "menu.subtitle"
+anchor = "center"
+x = -115.0
+y = 84.0
+scale = 2.0
+color = "dim_menu"
+text_key = "menu.subtitle"
+
+[[ui.label]]
+id = "menu.hint"
+anchor = "center"
+x = -165.0
+y = 686.0
+scale = 1.5
+color = "dim_menu"
+text_key = "menu.hint"
+
+[[ui.label]]
+id = "about.title"
+anchor = "center"
+x = -75.0
+y = 84.0
+scale = 4.0
+color = "cyan"
+text_key = "about.title"
+
+[[ui.label]]
+id = "about.line1"
+anchor = "center"
+x = -255.0
+y = 146.0
+scale = 1.3
+color = "white"
+text_key = "about.line1"
+
+[[ui.label]]
+id = "about.line2"
+anchor = "center"
+x = -255.0
+y = 172.0
+scale = 1.3
+color = "dim_menu"
+text_key = "about.line2"
+
+[[ui.label]]
+id = "about.line3"
+anchor = "center"
+x = -255.0
+y = 198.0
+scale = 1.3
+color = "dim_menu"
+text_key = "about.line3"
+
+[[ui.label]]
+id = "about.line4"
+anchor = "center"
+x = -255.0
+y = 224.0
+scale = 1.3
+color = "dim_menu"
+text_key = "about.line4"
+
+[[ui.label]]
+id = "about.controls1"
+anchor = "center"
+x = -255.0
+y = 266.0
+scale = 1.3
+color = "white"
+text_key = "about.controls1"
+
+[[ui.label]]
+id = "about.controls2"
+anchor = "center"
+x = -255.0
+y = 290.0
+scale = 1.3
+color = "white"
+text_key = "about.controls2"
+
+[[ui.label]]
+id = "about.controls3"
+anchor = "center"
+x = -255.0
+y = 314.0
+scale = 1.3
+color = "white"
+text_key = "about.controls3"
+
+[[ui.label]]
+id = "about.scoring"
+anchor = "center"
+x = -255.0
+y = 340.0
+scale = 1.3
+color = "cyan"
+text_key = "about.scoring"
+
+[[ui.label]]
+id = "pause.title"
+anchor = "center"
+x = -95.0
+y = 120.0
+scale = 4.0
+color = "amber"
+text_key = "pause.title"
+
+[[ui.label]]
+id = "pause.hint"
+anchor = "center"
+x = -110.0
+y = 400.0
+scale = 1.5
+color = "dim_menu"
+text_key = "pause.hint"
+
+[[ui.button]]
+id = "menu.start"
+anchor = "center"
+x = -150.0
+y = 224.0
+w = 300.0
+h = 52.0
+accent = true
+label_key = "menu.btn_start"
+
+[[ui.button]]
+id = "menu.about"
+anchor = "center"
+x = -150.0
+y = 290.0
+w = 300.0
+h = 52.0
+label_key = "menu.btn_about"
+
+[[ui.button]]
+id = "menu.quit"
+anchor = "center"
+x = -150.0
+y = 356.0
+w = 300.0
+h = 52.0
+label_key = "menu.btn_quit"
+
+[[ui.button]]
+id = "about.back"
+anchor = "center"
+x = -140.0
+y = 380.0
+w = 280.0
+h = 50.0
+accent = true
+label_key = "about.btn_back"
+
+[[ui.button]]
+id = "pause.menu"
+anchor = "center"
+x = -160.0
+y = 252.0
+w = 320.0
+h = 50.0
+accent = true
+label_key = "pause.btn_menu"
+
+[[ui.button]]
+id = "pause.quit"
+anchor = "center"
+x = -160.0
+y = 318.0
+w = 320.0
+h = 50.0
+label_key = "pause.btn_quit"

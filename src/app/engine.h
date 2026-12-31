@@ -1,10 +1,16 @@
 #pragma once
 
+#include "config/hot_reload.h"
+#include "config/scene_layout.h"
+#include "config/ui_layout.h"
 #include "core/command.h"
 #include "core/config.h"
 #include "core/frame_clock.h"
 #include "editor/editor.h"
+#include "editor/font.h"
+#include "i18n/localization.h"
 #include "io/scene_format.h"
+#include "platform/system.h"
 #include "platform/window.h"
 #include "render/deferred.h"
 #include "render/renderer.h"
@@ -33,14 +39,18 @@ void write_scene_config_to(ConfigRegistry &config, const script::SceneConfig &cf
 
 struct EngineDesc {
     std::string assets_dir;    // 空则自动解析 <exe>/../assets 或 <exe>/assets
-    std::string cfg_path;      // 可选：启动时 exec_cfg
+    std::string cfg_path;      // 可选：启动时载入 cfg 并纳入热重载
     std::string scene_path;    // 可选：启动时 load_scene(.octascene)
+    std::string layout_path;   // 可选：启动时载入 .octalayout 并纳入热重载
+    std::string ui_path;       // 可选：启动时载入 .ui 并纳入热重载
     std::string script_path;   // 可选：覆盖 qot 模块路径
     std::string log_path;      // 可选：日志文件
     std::string world_path;    // 可选：.ogz 地图（只读）
     bool cube_demo = false;    // true：构建内置 cube 世界演示
     bool no_script = false;    // true：完全不加载 qot 与桥 DLL
     bool headless = false;     // true：不创建窗口/GL 上下文（纯 CPU 配置与场景）
+    bool hot_reload = false;   // true：轮询 cfg / .octascene / .octalayout / .ui 并热重载
+    std::string language;      // 可选：初始语言（如 en / zh，默认取 ui.language）
 };
 
 // C++ 主 API 门面：单一持有配置/命令/帧时钟/VFS/资源/场景/渲染器/窗口/设备/可选 qot 运行时。
@@ -60,7 +70,31 @@ public:
     bool save_cfg(const std::string &path) const;
     bool load_scene(const std::string &path);
     bool save_scene(const std::string &path) const;
+    bool load_layout(const std::string &path);
+    bool save_layout(const std::string &path) const;
+    bool load_ui(const std::string &path);
     bool exec_command(const char *line, std::string &out);
+
+    // 声明式配置与热重载
+    bool watch_config(const std::string &path, bool allow_dynamic = true);
+    bool watch_scene(const std::string &path);
+    bool watch_layout(const std::string &path);
+    bool watch_ui(const std::string &path);
+    bool reload_config_now(const std::string &path = "");
+    bool reload_layout_now(const std::string &path = "");
+    bool reload_ui_now(const std::string &path = "");
+    // 轮询配置/布局文件变化并按需重载；返回成功重载的文件数
+    u32 poll_hot_reload(f64 now = -1.0);
+    void set_hot_reload_enabled(bool enabled) { hot_reload_enabled_ = enabled; }
+    bool hot_reload_enabled() const { return hot_reload_enabled_; }
+    config::HotReloadManager &hot_reload() { return hot_reload_; }
+    config::SceneLayout &layout() { return layout_; }
+    const config::UiLayout &ui_layout() const { return ui_layout_; }
+    config::UiLayout &ui_layout() { return ui_layout_; }
+    i18n::Localization &localization() { return localization_; }
+    const i18n::Localization &localization() const { return localization_; }
+    bool set_language(const std::string &lang);
+    editor::UiFontDesc font_desc() const;
 
     // cube 世界 + PVS + 光照图集资产（C++ 主 API）
     bool set_cube_world(const world::CubeWorld &world,
@@ -160,6 +194,16 @@ private:
     bool cube_active_ = false;
     bool graphics_ready_ = false;
     bool initialized_ = false;
+    config::HotReloadManager hot_reload_;
+    config::SceneLayout layout_;
+    config::UiLayout ui_layout_;
+    i18n::Localization localization_;
+    std::string cfg_path_;
+    std::string scene_path_;
+    std::string layout_path_;
+    std::string ui_path_;
+    bool hot_reload_enabled_ = false;
+    platform::SteadyClock hot_reload_clock_;
 };
 
 }  // namespace octa::app

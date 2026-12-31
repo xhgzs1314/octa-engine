@@ -1,8 +1,10 @@
 #include "core/config.h"
+#include "core/cfg_doc.h"
 #include "core/log.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -21,58 +23,6 @@ std::string quote_escape(const std::string &s)
     }
     out.push_back('"');
     return out;
-}
-
-bool parse_quoted(const std::string &line, std::string &key, std::string &value, std::string &err)
-{
-    std::size_t i = 0;
-    while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
-    std::size_t start = i;
-    while (i < line.size() && !std::isspace(static_cast<unsigned char>(line[i]))) ++i;
-    key = line.substr(start, i - start);
-    if (key.empty()) {
-        err = "empty key";
-        return false;
-    }
-    while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
-    if (i >= line.size()) {
-        err = "missing value";
-        return false;
-    }
-    value.clear();
-    if (line[i] == '"') {
-        ++i;
-        bool closed = false;
-        while (i < line.size()) {
-            char c = line[i++];
-            if (c == '\\') {
-                if (i >= line.size()) {
-                    err = "unterminated escape";
-                    return false;
-                }
-                value.push_back(line[i++]);
-            } else if (c == '"') {
-                closed = true;
-                break;
-            } else {
-                value.push_back(c);
-            }
-        }
-        if (!closed) {
-            err = "unterminated quoted string";
-            return false;
-        }
-    } else {
-        start = i;
-        while (i < line.size() && !std::isspace(static_cast<unsigned char>(line[i]))) ++i;
-        value = line.substr(start, i - start);
-    }
-    while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
-    if (i < line.size() && line[i] != '#') {
-        err = "unexpected trailing characters";
-        return false;
-    }
-    return true;
 }
 
 const char *type_name(VarType t)
@@ -124,10 +74,118 @@ bool ConfigRegistry::register_var(const VarDesc &desc)
         v.num_value = 0.0;
     } else {
         v.num_value = desc.default_num;
-        v.str_value = std::to_string(desc.default_num);
+        char buf[64];
+        if (desc.type == VarType::Int) {
+            std::snprintf(buf, sizeof(buf), "%d", static_cast<i32>(desc.default_num));
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.9g", desc.default_num);
+        }
+        v.str_value = buf;
     }
     vars_.push_back(std::move(v));
     return true;
+}
+
+bool ConfigRegistry::register_dynamic(const char *name, const char *value)
+{
+    if (find(name)) return false;
+    if (!name || !*name) return false;
+    const std::string text = value ? value : "";
+    std::string lower = text;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    VarDesc d{};
+    d.name = name;
+    d.flags = VarFlags::Dynamic;
+    if (lower == "true" || lower == "false" || lower == "yes" || lower == "no" ||
+        lower == "on" || lower == "off") {
+        d.type = VarType::Bool;
+        d.default_num = (lower == "true" || lower == "yes" || lower == "on") ? 1.0 : 0.0;
+        d.min_val = 0.0;
+        d.max_val = 1.0;
+    } else if (!text.empty() && text.find_first_of(" \t\n\r\"'") == std::string::npos) {
+        char *end = nullptr;
+        const f64 fv = std::strtod(text.c_str(), &end);
+        if (end && *end == '\0' && std::isfinite(fv)) {
+            const bool is_int = text.find_first_of(".eE") == std::string::npos;
+            d.type = is_int ? VarType::Int : VarType::Float;
+            d.default_num = fv;
+            d.min_val = -1e30;
+            d.max_val = 1e30;
+        } else {
+            d.type = VarType::String;
+            d.default_str = text.c_str();
+        }
+    } else {
+        d.type = VarType::String;
+        d.default_str = text.c_str();
+    }
+    return register_var(d);
+}
+
+bool ConfigRegistry::is_dynamic(const char *name) const
+{
+    const Var *v = find(name);
+    return v && has_flag(v->desc.flags, VarFlags::Dynamic);
+}
+
+bool ConfigRegistry::reset_to_default(const char *name)
+{
+    Var *v = find(name);
+    if (!v) {
+        log(LogLevel::Error, "config: unknown variable '%s'", name ? name : "(null)");
+        return false;
+    }
+    if (has_flag(v->desc.flags, VarFlags::ReadOnly)) {
+        log(LogLevel::Error, "config: '%s' is read-only", v->name.c_str());
+        return false;
+    }
+    const std::string old_str = v->str_value;
+    const f64 old_num = v->num_value;
+    if (v->desc.type == VarType::String) {
+        v->str_value = v->desc.default_str ? v->desc.default_str : "";
+        v->num_value = 0.0;
+    } else {
+        v->num_value = v->desc.default_num;
+        v->str_value = (v->desc.type == VarType::Int)
+            ? std::to_string(static_cast<i32>(v->desc.default_num))
+            : [](f64 d) {
+                  char buf[64];
+                  std::snprintf(buf, sizeof(buf), "%.9g", d);
+                  return std::string(buf);
+              }(v->desc.default_num);
+    }
+    if (v->str_value != old_str || v->num_value != old_num) notify_change(*v);
+    return true;
+}
+
+u32 ConfigRegistry::reset_all(bool dynamic_only)
+{
+    const bool prev_batch = batch_persist_;
+    set_batch_persist(true);
+    u32 changed = 0;
+    for (auto &v : vars_) {
+        if (has_flag(v.desc.flags, VarFlags::ReadOnly)) continue;
+        if (dynamic_only && !has_flag(v.desc.flags, VarFlags::Dynamic)) continue;
+        const std::string old_str = v.str_value;
+        const f64 old_num = v.num_value;
+        if (v.desc.type == VarType::String) {
+            v.str_value = v.desc.default_str ? v.desc.default_str : "";
+            v.num_value = 0.0;
+        } else {
+            v.num_value = v.desc.default_num;
+            v.str_value = (v.desc.type == VarType::Int)
+                ? std::to_string(static_cast<i32>(v.desc.default_num))
+                : [](f64 d) {
+                      char buf[64];
+                      std::snprintf(buf, sizeof(buf), "%.9g", d);
+                      return std::string(buf);
+                  }(v.desc.default_num);
+        }
+        if (v.str_value != old_str || v.num_value != old_num) ++changed;
+    }
+    set_batch_persist(prev_batch);
+    return changed;
 }
 
 void ConfigRegistry::notify_change(Var &v)
@@ -277,6 +335,53 @@ bool ConfigRegistry::set_from_string(const char *name, const char *value)
     return false;
 }
 
+bool ConfigRegistry::validate_from_string(const char *name, const char *value,
+                                          std::string &err) const
+{
+    const Var *v = find(name);
+    if (!v) {
+        err = "unknown variable";
+        return false;
+    }
+    if (has_flag(v->desc.flags, VarFlags::ReadOnly)) {
+        err = "read-only";
+        return false;
+    }
+    if (!value) {
+        err = "missing value";
+        return false;
+    }
+    switch (v->desc.type) {
+        case VarType::String: return true;
+        case VarType::Bool: {
+            std::string s = value;
+            std::transform(s.begin(), s.end(), s.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (s == "true" || s == "1" || s == "yes" || s == "on" ||
+                s == "false" || s == "0" || s == "no" || s == "off") return true;
+            err = "invalid bool value";
+            return false;
+        }
+        case VarType::Int:
+        case VarType::Float: {
+            char *end = nullptr;
+            const f64 d = std::strtod(value, &end);
+            while (end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+            if (!end || *end != '\0' || !std::isfinite(d)) {
+                err = "invalid numeric value";
+                return false;
+            }
+            if (d < v->desc.min_val || d > v->desc.max_val) {
+                err = "value out of valid range";
+                return false;
+            }
+            return true;
+        }
+    }
+    err = "invalid type";
+    return false;
+}
+
 bool ConfigRegistry::get_int(const char *name, i32 &out) const
 {
     const Var *v = find(name);
@@ -414,31 +519,49 @@ bool ConfigRegistry::write_cfg(const char *path) const
 bool ConfigRegistry::exec_cfg(const char *path)
 {
     if (!path || !*path) return false;
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        log(LogLevel::Error, "config: failed to open cfg '%s'", path);
-        return false;
-    }
-    std::string line;
-    u32 line_no = 0;
+    CfgDoc doc;
+    return doc.load_file(path) && doc.apply_to(*this, false);
+}
+
+bool ConfigRegistry::exec_cfg_text(const char *text, const char *source,
+                                   bool allow_dynamic)
+{
+    if (!text) return false;
+    CfgDoc doc;
+    return doc.parse_text(text, source) && doc.apply_to(*this, allow_dynamic);
+}
+
+bool ConfigRegistry::apply_doc(const CfgDoc &doc, bool allow_dynamic,
+                               bool reset_missing)
+{
+    std::vector<std::pair<std::string, std::string>> saved;
+    saved.reserve(vars_.size());
+    for (const auto &v : vars_) saved.emplace_back(v.name, v.str_value);
+
+    const bool prev_batch = batch_persist_;
+    set_batch_persist(true);
     bool ok = true;
-    while (std::getline(in, line)) {
-        ++line_no;
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        std::size_t i = 0;
-        while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
-        if (i >= line.size() || line[i] == '#') continue;
-        std::string key, value, err;
-        if (!parse_quoted(line, key, value, err)) {
-            log(LogLevel::Error, "config: %s:%u: %s", path, line_no, err.c_str());
-            ok = false;
-            continue;
+    if (reset_missing) reset_all(false);
+    if (!doc.apply_to(*this, allow_dynamic, nullptr)) ok = false;
+
+    if (!ok) {
+        for (auto &v : vars_) {
+            v.dirty = false;
+            v.str_value.clear();
+            v.num_value = 0.0;
         }
-        if (!set_from_string(key.c_str(), value.c_str())) {
-            log(LogLevel::Error, "config: %s:%u: failed to set '%s'", path, line_no, key.c_str());
-            ok = false;
+        for (const auto &kv : saved) {
+            Var *v = find(kv.first.c_str());
+            if (!v) continue;
+            v->str_value = kv.second;
+            if (v->desc.type == VarType::String) {
+                v->num_value = 0.0;
+            } else {
+                v->num_value = std::strtod(kv.second.c_str(), nullptr);
+            }
         }
     }
+    set_batch_persist(prev_batch);
     return ok;
 }
 

@@ -63,6 +63,13 @@ void register_engine_cvars(ConfigRegistry &config)
     // M9 渲染路径与延迟渲染开关：0=forward 原链路，1=deferred（G-buffer/法线/阴影）
     num("render.deferred", 0, 0, 1, VarFlags::Persist);
     num("render.shadows", 1, 0, 1, VarFlags::Persist);
+    num("render.shadow_size", 512, 128, 2048, VarFlags::Persist);
+    num("render.normal_maps", 1, 0, 1, VarFlags::Persist);
+    num("hot_reload.interval", 0.12, 0.01, 5.0, VarFlags::Persist);
+    num("resource.auto_poll", 1, 0, 1, VarFlags::Persist);
+    str("ui.language", "en", VarFlags::Persist);
+    num("ui.font_size", 10, 4, 64, VarFlags::Persist);
+    str("ui.font_family", "", VarFlags::Persist);
     num("render.cube_pvs", 1, 0, 1, VarFlags::Persist);
     num("render.cube_occlusion", 1, 0, 1, VarFlags::Persist);
     num("render.cube_direction_maps", 0, 0, 1, VarFlags::Persist);
@@ -168,10 +175,30 @@ void Engine::register_commands()
     });
     add("help", "", [](const std::vector<std::string> &, void *, std::string &out) {
         out = "whitelisted commands: quit echo help config.write config.reload scene.load "
-              "scene.save scene.create scene.switch scene.destroy scene.list texture.reload "
+              "scene.save scene.reload layout.load layout.save layout.reload ui.load ui.reload "
+              "scene.create scene.switch scene.destroy scene.list texture.reload "
               "script.reload entity.create entity.destroy entity.move entity.select editor.undo "
-              "editor.redo prefab.save prefab.spawn world.load world.bake world.pvs world.dirty";
+              "editor.redo prefab.save prefab.spawn world.load world.bake world.pvs world.dirty "
+              "locale.set locale.list";
         log(LogLevel::Info, "%s", out.c_str());
+        return true;
+    });
+    add("locale.set", "s", [](const std::vector<std::string> &args, void *user,
+                              std::string &out) {
+        auto *e = static_cast<Engine *>(user);
+        const bool ok = e->set_language(args[1]);
+        if (ok) e->config().set_string("ui.language", e->localization().language().c_str());
+        out = e->localization().language();
+        return ok;
+    });
+    add("locale.list", "", [](const std::vector<std::string> &, void *user,
+                              std::string &out) {
+        auto *e = static_cast<Engine *>(user);
+        out.clear();
+        for (const auto &lang : e->localization().available_languages()) {
+            if (!out.empty()) out.push_back(' ');
+            out += lang;
+        }
         return true;
     });
     add("world.load", "s", [](const std::vector<std::string> &args, void *user,
@@ -217,11 +244,13 @@ void Engine::register_commands()
         out = path;
         return e->config_.write_cfg(path.c_str());
     });
-    add("config.reload", "", [](const std::vector<std::string> &, void *user,
-                                std::string &out) {
+    add("config.reload", "v", [](const std::vector<std::string> &args, void *user,
+                                 std::string &out) {
         auto *e = static_cast<Engine *>(user);
-        out = e->default_cfg_path_;
-        return e->config_.exec_cfg(e->default_cfg_path_.c_str());
+        const std::string path = args.size() > 1 ? args[1] : e->cfg_path_;
+        out = path;
+        if (path.empty()) out = e->default_cfg_path_;
+        return e->reload_config_now(path.empty() ? e->default_cfg_path_ : path);
     });
     add("scene.load", "s", [](const std::vector<std::string> &args, void *user,
                               std::string &out) {
@@ -234,6 +263,46 @@ void Engine::register_commands()
         auto *e = static_cast<Engine *>(user);
         out = args[1];
         return e->save_scene(args[1]);
+    });
+    add("scene.reload", "v", [](const std::vector<std::string> &args, void *user,
+                                std::string &out) {
+        auto *e = static_cast<Engine *>(user);
+        const std::string path = args.size() > 1 ? args[1]
+            : (e->scene_path_.empty() ? e->default_scene_path_ : e->scene_path_);
+        out = path;
+        return e->load_scene(path);
+    });
+    add("layout.load", "s", [](const std::vector<std::string> &args, void *user,
+                               std::string &out) {
+        auto *e = static_cast<Engine *>(user);
+        out = args[1];
+        return e->load_layout(args[1]);
+    });
+    add("layout.save", "s", [](const std::vector<std::string> &args, void *user,
+                               std::string &out) {
+        auto *e = static_cast<Engine *>(user);
+        out = args[1];
+        return e->save_layout(args[1]);
+    });
+    add("layout.reload", "v", [](const std::vector<std::string> &args, void *user,
+                                 std::string &out) {
+        auto *e = static_cast<Engine *>(user);
+        const std::string path = args.size() > 1 ? args[1] : e->layout_path_;
+        out = path;
+        return e->reload_layout_now(path);
+    });
+    add("ui.load", "s", [](const std::vector<std::string> &args, void *user,
+                           std::string &out) {
+        auto *e = static_cast<Engine *>(user);
+        out = args[1];
+        return e->load_ui(args[1]);
+    });
+    add("ui.reload", "v", [](const std::vector<std::string> &args, void *user,
+                             std::string &out) {
+        auto *e = static_cast<Engine *>(user);
+        const std::string path = args.size() > 1 ? args[1] : e->ui_path_;
+        out = path;
+        return e->reload_ui_now(path);
     });
     add("texture.reload", "s", [](const std::vector<std::string> &args, void *user,
                                   std::string &out) {
@@ -426,7 +495,31 @@ bool Engine::init(const EngineDesc &desc)
     vfs_->add_dir(platform::temp_dir());
     vfs_->add_dir(assets_dir_);
 
-    if (!desc.cfg_path.empty() && !load_cfg(desc.cfg_path)) return false;
+    const u32 lang_packs = localization_.load_dir(platform::join_path(assets_dir_, "lang"));
+    ui_layout_.set_text_resolver(
+        [this](const std::string &key, const std::string &fallback) {
+            return localization_.tr(key, fallback);
+        });
+    {
+        std::string lang;
+        config_.get_string("ui.language", lang);
+        if (!desc.language.empty()) lang = desc.language;
+        localization_.set_language(lang);
+        config_.set_string("ui.language", localization_.language().c_str());
+        log(LogLevel::Debug, "i18n: loaded %u language pack(s), active=%s", lang_packs,
+            localization_.language().c_str());
+    }
+
+    cfg_path_ = desc.cfg_path;
+    layout_path_ = desc.layout_path;
+    ui_path_ = desc.ui_path;
+    hot_reload_enabled_ = desc.hot_reload;
+    {
+        f64 interval = 0.12;
+        config_.get_double("hot_reload.interval", interval);
+        hot_reload_.set_interval(interval);
+    }
+    if (!cfg_path_.empty() && !watch_config(cfg_path_, true)) return false;
 
     runtime_.reset(new script::SceneRuntime());
     if (!desc.no_script) {
@@ -457,9 +550,29 @@ editor::Editor *Engine::editor_for_scene(const std::string &name)
     auto it = scene_editors_.find(name);
     if (it != scene_editors_.end()) return it->second.get();
     auto ed = std::make_unique<editor::Editor>(*scene);
+    ed->set_localization(&localization_);
     editor::Editor *ptr = ed.get();
     scene_editors_.emplace(name, std::move(ed));
     return ptr;
+}
+
+bool Engine::set_language(const std::string &lang)
+{
+    if (!localization_.set_language(lang)) return false;
+    localization_.reload();
+    localization_.set_language(lang);
+    return true;
+}
+
+editor::UiFontDesc Engine::font_desc() const
+{
+    editor::UiFontDesc d;
+    f64 size = 10.0;
+    if (config_.get_double("ui.font_size", size)) {
+        d.em_height = static_cast<f32>(std::max(4.0, std::min(64.0, size)));
+    }
+    config_.get_string("ui.font_family", d.family);
+    return d;
 }
 
 void Engine::rebind_editor()
@@ -528,6 +641,18 @@ bool Engine::init_graphics(const script::SceneConfig &cfg)
     graphics_ready_ = true;
     if (!pending_scene_path_.empty() && !load_scene(pending_scene_path_)) {
         log(LogLevel::Error, "engine: failed to load pending scene '%s'", pending_scene_path_.c_str());
+        shutdown();
+        return false;
+    }
+    if (!layout_path_.empty() && !watch_layout(layout_path_)) {
+        shutdown();
+        return false;
+    }
+    if (!ui_path_.empty() && !watch_ui(ui_path_)) {
+        shutdown();
+        return false;
+    }
+    if (!scene_path_.empty() && !watch_scene(scene_path_)) {
         shutdown();
         return false;
     }
@@ -600,8 +725,11 @@ bool Engine::load_scene(const std::string &path)
     }
     const bool ok = io::load_scene(path, *scene_manager_->active(), meta_);
     if (ok) {
+        scene_path_ = path;
         set_scene_items_mode(scene_manager_->active_name(), true);
         apply_scene_config(read_scene_config());
+        rebind_editor();
+        if (!hot_reload_.target(path)) watch_scene(path);
     }
     return ok;
 }
@@ -610,6 +738,125 @@ bool Engine::save_scene(const std::string &path) const
 {
     if (!scene_manager_ || !scene_manager_->active()) return false;
     return io::save_scene(path, *scene_manager_->active(), meta_);
+}
+
+bool Engine::load_layout(const std::string &path)
+{
+    if (!scene_manager_ || !scene_manager_->active() || !resources_) {
+        log(LogLevel::Error, "engine: load_layout requires graphics initialized");
+        return false;
+    }
+    const auto res = layout_.load(path, resources_.get(), nullptr);
+    if (!res.ok) return false;
+    if (!layout_.apply(*scene_manager_->active(), meta_)) return false;
+    layout_path_ = path;
+    set_scene_items_mode(scene_manager_->active_name(), true);
+    apply_scene_config(read_scene_config());
+    rebind_editor();
+    hot_reload_.remove_file(path);
+    watch_layout(path);
+    return true;
+}
+
+bool Engine::save_layout(const std::string &path) const
+{
+    if (!scene_manager_ || !scene_manager_->active()) return false;
+    const std::string text = config::SceneLayout::dump_scene(*scene_manager_->active(), meta_);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        log(LogLevel::Error, "engine: failed to write layout '%s'", path.c_str());
+        return false;
+    }
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    out.flush();
+    if (!out) return false;
+    log(LogLevel::Info, "engine: saved layout '%s' (%zu bytes)", path.c_str(), text.size());
+    return true;
+}
+
+bool Engine::load_ui(const std::string &path)
+{
+    if (!ui_layout_.load(path)) return false;
+    ui_path_ = path;
+    return true;
+}
+
+bool Engine::watch_config(const std::string &path, bool allow_dynamic)
+{
+    if (path.empty()) return false;
+    cfg_path_ = path;
+    return hot_reload_.add_file(path, config::make_config_hooks(config_, allow_dynamic, true),
+                                true);
+}
+
+bool Engine::watch_scene(const std::string &path)
+{
+    if (path.empty() || !scene_manager_ || !scene_manager_->active()) return false;
+    scene_path_ = path;
+    config::ReloadHooks h;
+    h.user = this;
+    h.parse_doc = false;
+    h.apply = [](const std::string &p, const CfgDoc &, void *user) {
+        auto *e = static_cast<Engine *>(user);
+        return e->load_scene(p);
+    };
+    hot_reload_.remove_file(path);
+    return hot_reload_.add_file(path, std::move(h), false) &&
+           hot_reload_.reload_now(path);
+}
+
+bool Engine::watch_layout(const std::string &path)
+{
+    if (path.empty() || !scene_manager_ || !scene_manager_->active() || !resources_) return false;
+    layout_path_ = path;
+    hot_reload_.remove_file(path);
+    const bool ok = hot_reload_.add_file(
+        path, layout_.make_hooks(*scene_manager_->active(), meta_, resources_.get()), false);
+    return ok && hot_reload_.reload_now(path);
+}
+
+bool Engine::watch_ui(const std::string &path)
+{
+    if (path.empty()) return false;
+    ui_path_ = path;
+    hot_reload_.remove_file(path);
+    return hot_reload_.add_file(path, ui_layout_.make_hooks(), true);
+}
+
+bool Engine::reload_config_now(const std::string &path)
+{
+    const std::string target = path.empty() ? cfg_path_ : path;
+    if (target.empty()) return false;
+    if (!hot_reload_.target(target)) return watch_config(target, true);
+    return hot_reload_.reload_now(target);
+}
+
+bool Engine::reload_layout_now(const std::string &path)
+{
+    const std::string target = path.empty() ? layout_path_ : path;
+    if (target.empty()) return false;
+    if (!hot_reload_.target(target)) return load_layout(target);
+    return hot_reload_.reload_now(target);
+}
+
+bool Engine::reload_ui_now(const std::string &path)
+{
+    const std::string target = path.empty() ? ui_path_ : path;
+    if (target.empty()) return false;
+    if (!hot_reload_.target(target)) return load_ui(target);
+    return hot_reload_.reload_now(target);
+}
+
+u32 Engine::poll_hot_reload(f64 now)
+{
+    f64 interval = 0.12;
+    config_.get_double("hot_reload.interval", interval);
+    hot_reload_.set_interval(interval);
+    f32 auto_poll = 1.0f;
+    config_.get_float("resource.auto_poll", auto_poll);
+    u32 n = auto_poll > 0.5f && resources_ ? (resources_->poll_changes() ? 1u : 0u) : 0u;
+    n += hot_reload_.poll(now < 0.0 ? hot_reload_clock_.now_sec() : now);
+    return n;
 }
 
 bool Engine::exec_command(const char *line, std::string &out)
@@ -800,6 +1047,7 @@ bool Engine::run_frame(f32 time_sec, const script::FrameOutput *frame_out,
 {
     OCTA_SHADOW_CALL();
     if (!graphics_ready_ || !device_ || !scene_manager_ || !scene_manager_->active()) return false;
+    if (hot_reload_enabled_) poll_hot_reload();
     const script::SceneConfig cfg = read_scene_config();
     if (window_width == 0) window_width = std::max(1u, window_.width());
     if (window_height == 0) window_height = std::max(1u, window_.height());
@@ -809,6 +1057,31 @@ bool Engine::run_frame(f32 time_sec, const script::FrameOutput *frame_out,
     config_.get_float("render.deferred", defer_flag);
     f32 shadow_flag = 1.0f;
     config_.get_float("render.shadows", shadow_flag);
+    f32 shadow_size_f = 512.0f, normal_maps_f = 1.0f;
+    config_.get_float("render.shadow_size", shadow_size_f);
+    config_.get_float("render.normal_maps", normal_maps_f);
+    const u32 shadow_size = static_cast<u32>(clampf(shadow_size_f, 128.0f, 2048.0f));
+    const bool normal_maps = normal_maps_f > 0.5f;
+    auto ensure_deferred = [&]() {
+        if (!deferred_) {
+            deferred_.reset(new render::DeferredRenderer());
+            if (!deferred_->init(*device_, window_width, window_height, shadow_size)) {
+                deferred_.reset();
+                log(LogLevel::Error, "engine: deferred renderer init failed");
+            }
+        } else if (deferred_->shadow_size() != shadow_size) {
+            deferred_->shutdown(*device_);
+            if (!deferred_->init(*device_, window_width, window_height, shadow_size)) {
+                deferred_.reset();
+                log(LogLevel::Error, "engine: deferred renderer reinit failed");
+            }
+        } else if (deferred_->width() != window_width ||
+                   deferred_->height() != window_height) {
+            if (!deferred_->resize(*device_, window_width, window_height)) {
+                log(LogLevel::Error, "engine: deferred renderer resize failed");
+            }
+        }
+    };
 
     scene::Scene &active_scene = *scene_manager_->active();
     const scene::Scene &cscene = active_scene;
@@ -849,23 +1122,15 @@ bool Engine::run_frame(f32 time_sec, const script::FrameOutput *frame_out,
         config_.get_float("render.cube_pvs", pvs_flag);
         config_.get_float("render.cube_occlusion", occ_flag);
         if (defer_flag > 0.5f) {
-            if (!deferred_) {
-                deferred_.reset(new render::DeferredRenderer());
-                if (!deferred_->init(*device_, window_width, window_height, 512)) {
-                    deferred_.reset();
-                    log(LogLevel::Error, "engine: deferred renderer init failed");
-                }
-            } else if (deferred_->width() != window_width || deferred_->height() != window_height) {
-                deferred_->resize(*device_, window_width, window_height);
-            }
+            ensure_deferred();
             if (deferred_ && deferred_->initialized()) {
                 world::Frustum frustum;
                 frustum.set_from_view_proj(proj * view);
                 render::DeferredConfig dcfg;
                 for (int i = 0; i < 4; ++i) dcfg.clear_color[i] = cfg.clear_color[i];
-                dcfg.shadow_size = 512;
+                dcfg.shadow_size = shadow_size;
                 dcfg.shadows = shadow_flag > 0.5f;
-                dcfg.normal_maps = true;
+                dcfg.normal_maps = normal_maps;
                 dcfg.exposure = cfg.post_exposure;
                 dcfg.vignette = cfg.post_vignette;
                 dcfg.tonemap_aces = static_cast<u32>(tm + 0.5f) == 1u;
@@ -908,17 +1173,7 @@ bool Engine::run_frame(f32 time_sec, const script::FrameOutput *frame_out,
                                            mesh_pipelines_, desc, &last_cube_stats_);
         }
     } else if (defer_flag > 0.5f) {
-        if (!deferred_) {
-            deferred_.reset(new render::DeferredRenderer());
-            if (!deferred_->init(*device_, window_width, window_height, 512)) {
-                deferred_.reset();
-                log(LogLevel::Error, "engine: deferred renderer init failed");
-            }
-        } else if (deferred_->width() != window_width || deferred_->height() != window_height) {
-            if (!deferred_->resize(*device_, window_width, window_height)) {
-                log(LogLevel::Error, "engine: deferred renderer resize failed");
-            }
-        }
+        ensure_deferred();
         if (deferred_ && deferred_->initialized()) {
             const mat4 proj = mat4::perspective(
                 radians(fov), static_cast<f32>(window_width) / static_cast<f32>(window_height),
@@ -928,9 +1183,9 @@ bool Engine::run_frame(f32 time_sec, const script::FrameOutput *frame_out,
             frustum.set_from_view_proj(proj * view);
             render::DeferredConfig dcfg;
             for (int i = 0; i < 4; ++i) dcfg.clear_color[i] = cfg.clear_color[i];
-            dcfg.shadow_size = 512;
+            dcfg.shadow_size = shadow_size;
             dcfg.shadows = shadow_flag > 0.5f;
-            dcfg.normal_maps = true;
+            dcfg.normal_maps = normal_maps;
             dcfg.exposure = cfg.post_exposure;
             dcfg.vignette = cfg.post_vignette;
             dcfg.tonemap_aces = static_cast<u32>(tm + 0.5f) == 1u;
@@ -984,6 +1239,7 @@ bool Engine::run_frame(f32 time_sec, const script::FrameOutput *frame_out,
 
 void Engine::shutdown()
 {
+    hot_reload_.clear();
     if (graphics_ready_ && device_) {
         if (deferred_) {
             deferred_->shutdown(*device_);

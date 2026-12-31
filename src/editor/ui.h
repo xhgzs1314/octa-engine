@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.h"
+#include "editor/font.h"
 #include "rhi/rhi.h"
 
 #include <string>
@@ -27,7 +28,7 @@ inline UiRect ui_inset(const UiRect &r, f32 amount)
     return {r.x - amount, r.y - amount, r.w + amount * 2.0f, r.h + amount * 2.0f};
 }
 
-// 即时模式 2D 绘制列表：三角形列表；纯色用图集白块，文本用 5x7 位图字形
+// 即时模式 2D 绘制列表：三角形列表；纯色用图集白块，文本用位图字形
 struct UiDrawList {
     struct Vertex {
         f32 x, y, u, v, r, g, b, a;
@@ -35,11 +36,13 @@ struct UiDrawList {
     std::vector<Vertex> vertices;
     u32 quad_count = 0;
     u32 glyph_count = 0;
+    UiFont *font = nullptr;  // 空则使用内置 5x7 ASCII 字形
 
     void clear();
     void rect(f32 x, f32 y, f32 w, f32 h, const UiColor &c);
     void panel(const UiRect &r, const UiColor &fill, const UiColor &border, f32 border_px = 1.0f);
     void text(f32 x, f32 y, const char *text, const UiColor &c, f32 scale = 1.0f);
+    f32 text_width(const char *text, f32 scale = 1.0f) const;
     u32 vertex_count() const { return static_cast<u32>(vertices.size()); }
 };
 
@@ -63,6 +66,8 @@ constexpr u32 kUiAtlasHeight = 64;
 
 // 生成 5x7 位图字体图集：16x8 个 8x8 单元（前 64 为 ASCII 32..95，第 64 个为实心白块）
 void generate_ui_font_atlas(std::vector<u8> &pixels, u32 &width, u32 &height);
+// 内置 5x7 ASCII 字形（小写折叠到大写），非 ASCII 返回 false
+bool builtin_ascii_glyph(u32 codepoint, bool pixels[7][5]);
 
 // 2D UI 批渲染器：动态顶点缓冲 + 像素正交映射 + 字体图集，输出到当前绑定 framebuffer
 class UiRenderer {
@@ -73,19 +78,31 @@ public:
     UiRenderer &operator=(const UiRenderer &) = delete;
 
     bool init(rhi::Device &device);
+    bool init(rhi::Device &device, const UiFontDesc &desc);
     void shutdown(rhi::Device &device);
     bool render(rhi::Device &device, const UiDrawList &draw, u32 fb_width, u32 fb_height);
 
-    rhi::TextureHandle atlas_texture() const { return atlas_; }
-    const std::vector<u8> &atlas_pixels() const { return atlas_pixels_; }
+    UiFont &font() { return font_; }
+    const UiFont &font() const { return font_; }
+    void bind_font(UiDrawList &draw);
+    rhi::TextureHandle atlas_texture() const;
+    const std::vector<u8> &atlas_pixels() const;
     bool initialized() const { return initialized_; }
 
 private:
+    bool sync_font_atlas(rhi::Device &device, const UiFont &font);
+
     rhi::PipelineHandle pipeline_ = kInvalidHandle;
     rhi::BufferHandle vbo_ = kInvalidHandle;
     rhi::TextureHandle atlas_ = kInvalidHandle;
+    rhi::TextureHandle font_atlas_ = kInvalidHandle;
+    u32 font_atlas_version_ = 0;
+    const UiFont *bound_font_ = nullptr;
+    u32 font_atlas_w_ = 0;
+    u32 font_atlas_h_ = 0;
     u32 vbo_capacity_ = 0;
     std::vector<u8> atlas_pixels_;
+    UiFont font_;
     bool initialized_ = false;
 };
 

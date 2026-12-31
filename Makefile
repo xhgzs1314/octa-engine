@@ -41,8 +41,8 @@ GAMEPLAY_TEST_OUT = bin/gameplay_test.exe
 GAMEPLAY_TEST_SRC = test/gameplay_test.cpp src/gameplay/ai.cpp src/gameplay/gameplay.cpp src/gameplay/nav.cpp
 GAMEPLAY_TEST_HDR = src/gameplay/ai.h src/gameplay/gameplay.h src/gameplay/nav.h
 NET_TEST_OUT = bin/net_test.exe
-NET_TEST_SRC = test/net_test.cpp src/net/net.cpp src/net/sync.cpp
-NET_TEST_HDR = src/net/net.h
+NET_TEST_SRC = test/net_test.cpp src/net/net.cpp src/net/sync.cpp src/net/persistence.cpp src/net/router.cpp src/net/gameplay_bridge.cpp src/gameplay/gameplay.cpp src/gameplay/ai.cpp src/gameplay/nav.cpp src/resource/vfs.cpp src/platform/file_lock.cpp src/security/hash.cpp src/core/log.cpp
+NET_TEST_HDR = src/net/net.h src/net/persistence.h src/net/router.h src/net/gameplay_bridge.h src/gameplay/gameplay.h src/gameplay/ai.h src/gameplay/nav.h src/resource/vfs.h src/platform/file_lock.h src/security/hash.h
 TEXCODEC_TEST_OUT = bin/texcodec_test.exe
 TEXCODEC_TEST_SRC = test/texcodec_test.cpp src/texcodec/texcodec.cpp src/texcodec/bc7.cpp src/texcodec/astc.cpp
 TEXCODEC_TEST_HDR = src/texcodec/texcodec.h src/texcodec/bc7_tables.inc src/texcodec/astc_tables.inc
@@ -145,7 +145,7 @@ gameplay-test: $(GAMEPLAY_TEST_SRC) $(GAMEPLAY_TEST_HDR)
 # 网络/服务端权威原语独立测试：不进入 all，不依赖 libocta.a/verify，不写 build/obj
 net-test: $(NET_TEST_SRC) $(NET_TEST_HDR)
 	@if not exist bin mkdir bin
-	$(CXX) $(CXXFLAGS) $(NET_TEST_SRC) -lws2_32 -o "$(subst /,\,$(NET_TEST_OUT))"
+	$(CXX) $(CXXFLAGS) $(NET_TEST_SRC) -lws2_32 -lz -o "$(subst /,\,$(NET_TEST_OUT))"
 
 # 压缩纹理编码器独立测试：不进入 all，不依赖 libocta.a/verify，不写 build/obj
 texcodec-test: $(TEXCODEC_TEST_SRC) $(TEXCODEC_TEST_HDR)

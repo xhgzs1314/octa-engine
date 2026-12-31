@@ -379,16 +379,57 @@ GameplayWorld::GameplayWorld()
     for (u32 i = 0; i < kMaxActors; ++i) slots_[i].gen = 1;
 }
 
+GameplayWorld::GameplayWorld(const GameplayWorld &o)
+    : slots_(o.slots_), weapons_(o.weapons_), weapon_names_(o.weapon_names_),
+      projectiles_(o.projectiles_), events_(o.events_), hooks_(o.hooks_),
+      collision_(o.collision_), rules_(o.rules_), active_actors_(o.active_actors_),
+      rng_state_(o.rng_state_), time_(o.time_)
+{
+    for (std::size_t i = 0; i < weapons_.size() && i < weapon_names_.size(); ++i) {
+        if (!weapon_names_[i].empty()) weapons_[i].name = weapon_names_[i].c_str();
+    }
+}
+
+GameplayWorld &GameplayWorld::operator=(const GameplayWorld &o)
+{
+    if (this == &o) return *this;
+    slots_ = o.slots_;
+    weapons_ = o.weapons_;
+    weapon_names_ = o.weapon_names_;
+    projectiles_ = o.projectiles_;
+    events_ = o.events_;
+    hooks_ = o.hooks_;
+    collision_ = o.collision_;
+    rules_ = o.rules_;
+    active_actors_ = o.active_actors_;
+    rng_state_ = o.rng_state_;
+    time_ = o.time_;
+    for (std::size_t i = 0; i < weapons_.size() && i < weapon_names_.size(); ++i) {
+        if (!weapon_names_[i].empty()) weapons_[i].name = weapon_names_[i].c_str();
+    }
+    return *this;
+}
+
 u32 GameplayWorld::add_weapon(const WeaponSpec &spec)
 {
     if (weapons_.size() >= kMaxWeapons) return kInvalidHandle;
     weapons_.push_back(spec);
+    weapon_names_.emplace_back();
     return static_cast<u32>(weapons_.size());
 }
 
 const WeaponSpec *GameplayWorld::weapon(u32 id) const
 {
     return (id != 0 && id <= weapons_.size()) ? &weapons_[id - 1] : nullptr;
+}
+
+const char *GameplayWorld::set_weapon_name(u32 id, std::string name)
+{
+    if (id == 0 || id > weapons_.size()) return nullptr;
+    if (weapon_names_.size() < weapons_.size()) weapon_names_.resize(weapons_.size());
+    weapon_names_[id - 1] = std::move(name);
+    weapons_[id - 1].name = weapon_names_[id - 1].c_str();
+    return weapons_[id - 1].name;
 }
 
 u32 GameplayWorld::add_actor(const Combatant &c)
@@ -405,6 +446,21 @@ u32 GameplayWorld::add_actor(const Combatant &c)
         return s.actor.id;
     }
     return kInvalidHandle;
+}
+
+bool GameplayWorld::restore_actor(const Combatant &c, u32 id)
+{
+    const u32 slot = id & 0xFFu;
+    if (id == kInvalidHandle || slot >= kMaxActors || c.weapon > weapons_.size() ||
+        c.ammo < 0) return false;
+    Slot &s = slots_[slot];
+    if (s.used) return false;
+    s.gen = id >> 8;
+    s.actor = c;
+    s.actor.id = id;
+    s.used = true;
+    ++active_actors_;
+    return true;
 }
 
 bool GameplayWorld::remove_actor(u32 id)
@@ -440,6 +496,11 @@ u32 GameplayWorld::projectile_count() const
     u32 n = 0;
     for (const Projectile &p : projectiles_) if (p.active) ++n;
     return n;
+}
+
+void GameplayWorld::set_projectiles(std::vector<Projectile> list)
+{
+    projectiles_ = std::move(list);
 }
 
 f32 GameplayWorld::rand01()

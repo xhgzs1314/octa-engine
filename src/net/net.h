@@ -317,6 +317,7 @@ private:
 
 struct InputCommand {
     u32 sequence = 0;
+    u32 peer_id = 0;
     u32 tick = 0;
     u32 move_x = 0;
     u32 move_y = 0;
@@ -336,6 +337,7 @@ public:
     AuthHooks hooks;
     Status submit_input(u32 peer_id, const InputCommand &cmd);
     Status step(u32 tick);
+    Status restore(const Snapshot &state);
     Snapshot snapshot() const { return state_; }
     u32 rejected_inputs() const { return rejected_; }
     const std::vector<InputCommand> &pending_inputs(u32 peer_id) const;

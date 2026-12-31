@@ -69,6 +69,8 @@ public:
     AiAgent *agent(u32 actor_id);
     const AiAgent *agent(u32 actor_id) const;
     u32 agent_count() const { return static_cast<u32>(agents_.size()); }
+    const std::vector<AiAgent> &agents() const { return agents_; }
+    void set_agents(std::vector<AiAgent> list);
 
     bool can_see(const GameplayWorld &w, u32 self, u32 other) const;
     // 只输出意图到 Combatant::intent；不隐式驱动物理或 World::update。

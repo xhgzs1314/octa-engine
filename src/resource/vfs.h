@@ -33,6 +33,10 @@ public:
                    std::string *resolved = nullptr) const;
     bool write_file(const std::string &virtual_path, const std::vector<u8> &data,
                     std::string *resolved = nullptr);
+    bool remove_file(const std::string &virtual_path);
+    bool rename_file(const std::string &from, const std::string &to);
+    // 首个可写目录挂载点的实际磁盘路径（供外部文件锁使用）
+    bool writable_path(const std::string &virtual_path, std::string *resolved = nullptr) const;
     // 汇总所有挂载点的虚拟文件（去重、排序）
     std::vector<std::string> list_files(const std::string &prefix = "") const;
     u32 mount_count() const;

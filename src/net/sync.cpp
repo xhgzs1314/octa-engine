@@ -267,7 +267,9 @@ Status ServerAuthority::submit_input(u32 peer_id, const InputCommand &cmd)
     }
     auto &q = inputs_[peer_id];
     if (q.size() >= 64) q.erase(q.begin());
-    q.push_back(cmd);
+    InputCommand stored = cmd;
+    stored.peer_id = peer_id;
+    q.push_back(stored);
     return Status::Ok;
 }
 
@@ -282,6 +284,16 @@ Status ServerAuthority::step(u32 tick)
     state_.tick = tick;
     state_.base_tick = 0;
     state_.mask = full_mask(field_count_);
+    return Status::Ok;
+}
+
+Status ServerAuthority::restore(const Snapshot &state)
+{
+    if (state.fields.size() != field_count_) return Status::InvalidArgument;
+    state_ = state;
+    state_.mask = full_mask(field_count_);
+    state_.base_tick = 0;
+    for (auto &q : inputs_) q.clear();
     return Status::Ok;
 }
 

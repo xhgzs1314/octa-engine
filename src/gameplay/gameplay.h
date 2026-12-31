@@ -4,7 +4,9 @@
 #include "core/types.h"
 
 #include <array>
+#include <deque>
 #include <map>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -206,13 +208,18 @@ void step_movement(Combatant &c, const MoveIntent &intent, f32 dt,
 class GameplayWorld {
 public:
     GameplayWorld();
+    GameplayWorld(const GameplayWorld &other);
+    GameplayWorld &operator=(const GameplayWorld &other);
 
     // 武器句柄从 1 起（0 保留给 kInvalidHandle，同时表示未装备）
     u32 add_weapon(const WeaponSpec &spec);
     const WeaponSpec *weapon(u32 id) const;
     u32 weapon_count() const { return static_cast<u32>(weapons_.size()); }
+    // 由 World 持有武器名字符串并返回稳定指针（反序列化/动态命名用）
+    const char *set_weapon_name(u32 id, std::string name);
 
     u32 add_actor(const Combatant &c);
+    bool restore_actor(const Combatant &c, u32 id); // 按精确句柄恢复（含 slot/gen）
     bool remove_actor(u32 id);
     Combatant *actor(u32 id);
     const Combatant *actor(u32 id) const;
@@ -243,6 +250,7 @@ public:
     u32 event_count() const { return static_cast<u32>(events_.size()); }
     u32 projectile_count() const;
     const std::vector<Projectile> &projectiles() const { return projectiles_; }
+    void set_projectiles(std::vector<Projectile> list);
 
     f32 rand01();
 
@@ -267,6 +275,7 @@ private:
 
     std::array<Slot, kMaxActors> slots_{};
     std::vector<WeaponSpec> weapons_;
+    std::deque<std::string> weapon_names_;
     std::vector<Projectile> projectiles_;
     std::vector<GameEvent> events_;
     GameplayHooks hooks_{};

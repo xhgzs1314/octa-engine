@@ -45,6 +45,11 @@ u32 AiBrain::add_agent(u32 actor_id, const AiSkill &skill)
     return actor_id;
 }
 
+void AiBrain::set_agents(std::vector<AiAgent> list)
+{
+    agents_ = std::move(list);
+}
+
 bool AiBrain::remove_agent(u32 actor_id)
 {
     for (auto it = agents_.begin(); it != agents_.end(); ++it) {

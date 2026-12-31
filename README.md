@@ -26,7 +26,7 @@ mingw32-make clean && mingw32-make -j4
 | `bin/octa_minimal.exe` | 最小模块示例，仅链接 `core+platform+rhi` |
 | `bin/security_test.exe` | 金币篡改**最小实测**（初始 100，只校验是否被篡改；`mingw32-make security-test` 仅编 2 源，不进入 `all`、不依赖 `verify`/聚合库） |
 | `bin/gameplay_test.exe` | 玩法/AI/武器原语独立测试（`mingw32-make gameplay-test` 仅编 4 源，不进入 `all`、不依赖 `verify`/聚合库） |
-| `bin/net_test.exe` | 网络/服务端权威原语独立测试（`mingw32-make net-test` 仅编 3 源，不进入 `all`、不依赖 `verify`/聚合库） |
+| `bin/net_test.exe` | 网络/服务端权威、持久化/路由与玩法桥接原语独立测试（`mingw32-make net-test` 仅编 13 源，不进入 `all`、不依赖 `verify`/聚合库） |
 | `bin/texcodec_test.exe` | 压缩纹理编码器独立测试（`mingw32-make texcodec-test` 仅编 4 源，不进入 `all`、不依赖 `verify`/聚合库） |
 | `bin/video_test.exe` | 视频帧源原语独立测试（`mingw32-make video-test` 仅编 6 源，不进入 `all`、不依赖 `verify`/聚合库） |
 | `bin/particle_test.exe` | 粒子原语独立测试 + GL 离屏效果验证（含 GPU 粒子模拟与点精灵，`mingw32-make particle-test` 仅编 9 源，不进入 `all`、不依赖 `verify`/聚合库） |
@@ -160,7 +160,7 @@ octa_minimal [--frames N] [--help]
 | `src/script/` | qot 宿主、C ABI 桥、桥 cvar/命令接入（次选） |
 | `src/security/` | 安全 & 防作弊原语（独立模块，详见「安全 & 防作弊原语」）：`hash`（`mac64`/`block_digest`/`Entropy`）、`IntegrityGuard` 分块滚动哈希、`PageSentinel` 页哨兵+VEH、`DebugRegisterProbe` DR7/调试器探针、`SealedState` 随机分片+多异址备份+quorum 多数表决自愈、`DecoyField` 蜜罐诱饵、`ShadowCall` 显式守卫与 `-finstrument-functions` 自动插桩、`OpaquePredicate`、`SecurityMonitor` 信誉评分与策略建议、`TimingProbe` 稳健异常、`EnvironmentProbe` 白名单+基线+加权置信度 |
 | `src/gameplay/` | 玩法 / AI / 武器原语（独立纯 CPU 模块，仅依赖 `core`，详见「游戏玩法 / AI / 武器原语」）：`WeaponSpec` 数据表 + Hitscan/Projectile/Bouncer、`GameplayWorld` 代际句柄/投射物/爆炸/护甲/击杀重生/`life_sequence`、固定子步 `step_movement`、`AiBrain` 状态栈/感知/瞄准/意图、`AiSquad` 编队槽位/分离力/意图合成、`WaypointGraph` + A*（代际戳+软障碍）+ `UniformGridIndex` 可插拔空间索引、`CollisionWorld` 内置 AABB 网格广相碰撞（`ray`/`resolve`/`can_occupy`/`provider`）、`GameRules` 计分与模式钩子；全部策略点可覆盖 |
-| `src/net/` | 网络 / 服务端权威原语（独立纯 CPU 模块，仅依赖 `core`，接口不含 Win32 类型，详见「网络 / 服务端权威与压缩纹理原语」）：`UdpSocket` 非阻塞回环收发、`Packet` 显式小端线格式、`ReliableChannel`（ack/ack_bits/重传/去重/有序与无序交付）、`Peer`/`NetHost`（server/client 握手/心跳/RTT/超时/事件环/钩子）、`DeltaEncoder`（基线快照+位掩码增量+varint 序列化）、`ServerAuthority`（输入校验/权威模拟/预测和解）、HTTP/1.1 解析与 WebSocket RFC6455 握手/帧编解码 |
+| `src/net/` | 网络 / 服务端权威 / 持久化与跨服路由原语（独立纯 CPU 模块，依赖 `core`/`platform`/`resource`/`security`/`gameplay`，接口不含 Win32 类型，详见「网络 / 服务端权威与压缩纹理原语」）：`UdpSocket` 非阻塞回环收发、`Packet` 显式小端线格式、`ReliableChannel`（ack/ack_bits/重传/去重/有序与无序交付）、`Peer`/`NetHost`（server/client 握手/心跳/RTT/超时/事件环/钩子）、`DeltaEncoder`（基线快照+位掩码增量+varint 序列化）、`ServerAuthority`（输入校验/权威模拟/预测和解/`restore`）、`persistence`（`WorldState`/`Snapshot` 版本化二进制 + CRC32 + 可选 `mac64` 认证、`MemoryStore`/`VfsStore` 原子替换与 `platform::FileLock` 跨进程独占锁、`Wal` 与 `StateJournal` 原子提交/回滚/崩溃恢复）、`router`（区域/房间路由表、订阅、`NetHost` 真实转发、`HandoffTicket` MAC+nonce 防重放与 pending 会话持久化）、`gameplay_bridge`（稳定代际句柄、完整武器/投射物/AI 编解码与扩展快照、`SnapshotJitterBuffer`/`SnapshotHistory` 抖动缓冲与回滚重放、`GameplayAuthority`）、HTTP/1.1 解析与 WebSocket RFC6455 握手/帧编解码 |
 | `src/texcodec/` | 通用压缩纹理 CPU 编码器（独立纯 CPU 模块，仅依赖 `core`，详见「网络 / 服务端权威与压缩纹理原语」）：`BC1`/`BC2`/`BC3`/`ETC1`/`ETC2_RGB8` 4×4、`BC7` 4×4、`ASTC_4x4`/`ASTC_5x5`/`ASTC_6x6` 块编码与解码（ASTC 解码覆盖 LDR 全模式：1–4 分区/混合端点格式/双平面/权重网格降采样/全部 LDR CEM 与量化档位；编码覆盖 1–3 分区/双平面/全部 LDR CEM）、`Registry` 可插拔块编码器钩子、非块整数倍尺寸边缘补齐、容量与坏块校验 |
 | `src/audio/` | 音频子模块（独立纯 CPU 原语 + 可插拔设备，详见「平台与音频原语」）：`AudioBuffer` PCM16、`Resampler`、`WavLoader`/`WavWriter`、`Synth` 波形与 ADSR、`AudioMixer` 多声部混音/声像/淡入淡出/距离衰减、`AudioHooks` 可覆盖、`WinMmAudioDevice`/`NullAudioDevice`、`AudioEngine` |
 | `src/video/` | 视频帧源与解码原语（独立模块，依赖 `core`/`resource`，详见「视频帧源原语」）：`VideoFrame`（RGBA8/RGB24/YUV420P/YUV422P/YUV444P/NV12）、`FrameSource`、`ImageSequenceSource`、`Y4mSource`（YUV4MPEG2 C420/C422/C444）、`MjpegAviSource`（RIFF AVI MJPG 帧经资源解码器或 `decode_override`）、`SyntheticFrameSource`、转换器（YUV 布局→RGBA8 BT.601/709 × Limited/Full + 线性色度、RGBA8→各 YUV 布局、RGB24↔RGBA8、任意布局缩放/裁剪）、`VideoHooks`（解码/后处理/时钟可覆盖）、`VideoPlayer`（帧钟同步/循环/丢帧/倍速/seek）、`VideoOutput`/`NullVideoOutput`/`CallbackVideoOutput` |
@@ -235,9 +235,11 @@ mingw32-make gameplay-test && bin\gameplay_test.exe
 
 ## 网络 / 服务端权威与压缩纹理原语
 
-两个独立纯 CPU 模块（均仅依赖 `core`，不耦合 RHI/Scene/qot，不进入主链 `--verify`/`--self-test`，按守则 2/9 由各自独立测试目标回归）：
+两个独立纯 CPU 模块（`src/net/` 依赖 `core`/`resource`/`gameplay`，`src/texcodec/` 仅依赖 `core`；不耦合 RHI/Scene/qot，不进入主链 `--verify`/`--self-test`，由各自独立测试目标回归）：
 
 - `src/net/`（入口 `#include "net/net.h"`，平台实现隐藏在 `.cpp`，接口不含 Win32 类型）：`UdpSocket` / `TcpSocket` / `TcpListener` 非阻塞收发与 RAII 关闭；`Packet` 19 字节显式小端头（magic/version/kind/channel/seq/ack/ack_bits，含 `Fragment`）；`ReliableChannel` 滑动窗口重传、32 位 ack_bits、去重与有序/无序交付；`NetHost` server/client 握手、心跳 RTT、超时、多 peer 上限与事件环，超 `NetConfig::mtu` 消息自动可靠分片/重组（14 字节分片头、上限 64 片、超时清理）、`probe_mtu` 通过 Ping/Pong 探测 `PeerStats::mtu`、`NetHooks`（`validate_connect`/`on_connect`/`on_disconnect`/`on_packet`/`seal_packet`/`open_packet` 可覆盖，后两者在 wire 层注入加密/认证）。`DeltaEncoder` 做基线快照 + 位掩码字段增量 + varint 序列化；`ServerAuthority` 提供输入校验、权威 step、预测与 `reconcile` 和解，`AuthHooks`（`validate_input`/`step_simulation`/`on_mismatch` 可覆盖），内置纯函数 `KinematicSimulation` 可直接接入。`HttpMessage`、`WebSocketFrame`、`ws_server_handshake` 与 `WebSocketEndpoint` 提供 HTTP/1.1 解析、RFC6455 服务端握手、TCP 粘包缓冲、mask 校验、ping/pong 与 close 完整浏览器接入闭环。不引入 ENet/SDL 等第三方硬依赖。
+- 服务端持久化与跨服路由（`#include "net/persistence.h"` / `"net/router.h"` / `"net/gameplay_bridge.h"`）：`WorldState`（tick + 有序 KV 条目）与 `Snapshot` 版本化小端帧（magic/version/长度/IEEE CRC32 + 可选 `mac64` 密钥认证，坏块、降级与尾随字节明确拒绝）；`SnapshotStore` 抽象（`read`/`write`/`exists`/`lock`/`unlock`/`atomic_write`）+ `MemoryStore` + `VfsStore`（注入 `resource::Vfs*`，临时文件原子替换与 `platform::FileLock` 跨进程独占锁），`PersistenceHooks`（`encode_state`/`decode_state`/`mac_key`/`on_commit`/`on_rollback`/`on_recover`）可替换状态编解码与回调；`Wal`（单调递增 seq 的 Put/Delete 帧日志 + `replay`）与 `StateJournal`（`stage`/`commit`/`rollback`/`save`/`recover`，先 WAL 后快照，任一失败恢复旧快照与旧 WAL）。`RouteTable`（区域/房间注册、负载与最轻节点选择）、`SubscriptionRegistry`、`Router::route`/`publish`/`forward`/`poll`（经 `NetHost` 真实 UDP 可靠转发）、`HandoffTicket` 版本化票据（CRC32 + 可选 `mac64` + nonce 防重放 + 过期检查）、`save_pending`/`load_pending` 迁移会话与已用 nonce 持久化、`begin_migration`/`complete_handoff`/`complete_migration`/`cancel_migration`，`RouterHooks` 可覆盖目标选择、授权、票据编解码与转发/迁移通知。`GameplayBridgeHooks` 与 `GameplayAuthority` 将稳定代际句柄的 `GameplayWorld` ↔ `Snapshot` 量化映射、扩展快照与完整武器/投射物/`AiBrain` 编解码、`InputCommand` ↔ `MoveIntent`、`ServerAuthority` 权威模拟/预测/和解、`SnapshotJitterBuffer` 抖动缓冲、`SnapshotHistory` 与 `rewind_and_replay` 延迟补偿、与 `WorldState`/`HandoffTicket` 串成闭环。
+
 - `src/texcodec/`（入口 `#include "texcodec/texcodec.h"`）：`Format::BC1`/`BC2`/`BC3`/`ETC1`/`ETC2_RGB8`/`BC7` 4×4 与 `ASTC_4x4`/`ASTC_5x5`/`ASTC_6x6` 块编码与解码（BC2 DXT3 显式 4-bit alpha、ETC2_RGB8 兼容 ETC1 编码；BC7 解码支持全部 8 种模式，编码覆盖 1/2/3 子集分区 + 模式 4/5/6 + p-bit 与最小二乘端点量化；ASTC 为 LDR 配置：解码支持 void-extent、全块模式/权重网格降采样与全部权重量化档位、1–4 分区（含混合端点格式）、双平面权重、全部 LDR CEM（亮度/亮度+alpha/RGB/RGBA 的 direct、base+offset、base+scale）；编码覆盖 4x4/5x5/6x6、1–3 分区、单/双平面与全部 LDR CEM），按块尺寸补齐边缘像素，输出容量与坏块严格校验；`Registry` 支持 `register_format`/`reset_format` 在零源码改动下替换任意格式块编码器（4x4 用经典块回调，非 4x4 用 `encode_rect`/`decode_rect`）。`BC1`/`BC3`/`BC7`/`ASTC_4x4` 的 `encode()` 输出可经 `rhi::TextureFormat::BC1_RGB` / `BC3_RGBA` / `BC7_RGBA` / `ASTC_4x4_RGBA` 由 GL 后端 `glCompressedTexImage2D` 上传，`Device::supports_texture_format()` 查询原生扩展能力；不支持时默认明确拒绝，提供 `TextureDesc::cpu_decode` 回调时可显式回退为 CPU 解码后的 RGBA8 上传（不改变原生能力查询结果）。
 
 ```cpp
@@ -277,7 +279,7 @@ mingw32-make net-test && bin\net_test.exe
 mingw32-make texcodec-test && bin\texcodec_test.exe
 ```
 
-`test/net_test.cpp` 仅编 3 源（测试 + `src/net/*.cpp`，链接 `-lws2_32`），`test/texcodec_test.cpp` 仅编 4 源（测试 + `src/texcodec/*.cpp`）；两者不进入 `all`、不跑全量/回归、不链接 `build/libocta.a`、不写入 `build/obj`。
+`test/net_test.cpp` 仅编 9 源（测试 + `src/net/*.cpp` + `src/gameplay/gameplay.cpp` + `src/resource/vfs.cpp` + `src/core/log.cpp`，链接 `-lws2_32 -lz`），`test/texcodec_test.cpp` 仅编 4 源（测试 + `src/texcodec/*.cpp`）；两者不进入 `all`、不跑全量/回归、不链接 `build/libocta.a`、不写入 `build/obj`。
 
 ## 词法 / 语法解析原语
 

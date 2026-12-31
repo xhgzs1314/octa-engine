@@ -31,6 +31,7 @@ MODULES = {
         "src/platform/process.cpp",
         "src/platform/system.cpp",
         "src/platform/filesystem.cpp",
+        "src/platform/file_lock.cpp",
         "src/platform/win32_window.cpp",
     ],
     "rhi": [
@@ -99,6 +100,9 @@ MODULES = {
     "net": [
         "src/net/net.cpp",
         "src/net/sync.cpp",
+        "src/net/persistence.cpp",
+        "src/net/router.cpp",
+        "src/net/gameplay_bridge.cpp",
     ],
     "texcodec": [
         "src/texcodec/texcodec.cpp",
@@ -144,7 +148,7 @@ DEPS = {
             "scene", "io", "render", "editor", "security"],
     "security": ["core", "platform"],
     "gameplay": ["core"],
-    "net": ["core"],
+    "net": ["core", "platform", "resource", "security", "gameplay"],
     "texcodec": ["core"],
     "parse": ["core"],
     "audio": ["core", "platform"],

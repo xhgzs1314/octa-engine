@@ -8,6 +8,16 @@
 #include <set>
 #include <zlib.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace octa::resource {
 
 namespace fs = std::filesystem;
@@ -257,6 +267,22 @@ struct Vfs::Impl {
         }
         return true;
     }
+
+    bool resolve_writable(const std::string &vpath, fs::path &full) const
+    {
+        for (const auto &m : mounts) {
+            if (m.kind != Kind::Dir) continue;
+            std::error_code ec;
+            const fs::path candidate = fs::path(m.path) / fs::path(vpath);
+            const std::string canon = fs::weakly_canonical(candidate, ec).string();
+            if (ec || canon.compare(0, m.path.size(), m.path) != 0 ||
+                (canon.size() != m.path.size() && canon[m.path.size()] != '\\' &&
+                 canon[m.path.size()] != '/')) continue;
+            full = candidate;
+            return true;
+        }
+        return false;
+    }
 };
 
 Vfs::Vfs() : impl_(new Impl()) {}
@@ -392,29 +418,55 @@ bool Vfs::write_file(const std::string &virtual_path, const std::vector<u8> &dat
                      std::string *resolved)
 {
     const std::string vpath = normalize_virtual_path(virtual_path);
-    if (vpath.empty()) return false;
-    for (const auto &m : impl_->mounts) {
-        if (m.kind != Impl::Kind::Dir) continue;
-        std::error_code ec;
-        const fs::path full = fs::path(m.path) / fs::path(vpath);
-        const std::string canon = fs::weakly_canonical(full, ec).string();
-        if (ec || canon.compare(0, m.path.size(), m.path) != 0 ||
-            (canon.size() != m.path.size() && canon[m.path.size()] != '\\' &&
-             canon[m.path.size()] != '/')) {
-            continue;
-        }
-        fs::create_directories(full.parent_path(), ec);
-        std::ofstream out(full, std::ios::binary | std::ios::trunc);
-        if (!out) continue;
-        out.write(reinterpret_cast<const char *>(data.data()),
-                  static_cast<std::streamsize>(data.size()));
-        out.flush();
-        if (!out) return false;
-        if (resolved) *resolved = full.string();
-        return true;
+    fs::path full;
+    if (vpath.empty() || !impl_->resolve_writable(vpath, full)) {
+        log(LogLevel::Error, "vfs: no writable mount for '%s'", vpath.c_str());
+        return false;
     }
-    log(LogLevel::Error, "vfs: no writable mount for '%s'", vpath.c_str());
-    return false;
+    std::error_code ec;
+    fs::create_directories(full.parent_path(), ec);
+    std::ofstream out(full, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char *>(data.data()),
+              static_cast<std::streamsize>(data.size()));
+    out.flush();
+    if (!out) return false;
+    if (resolved) *resolved = full.string();
+    return true;
+}
+
+bool Vfs::remove_file(const std::string &virtual_path)
+{
+    const std::string vpath = normalize_virtual_path(virtual_path);
+    fs::path full;
+    if (vpath.empty() || !impl_->resolve_writable(vpath, full)) return false;
+    std::error_code ec;
+    return fs::is_regular_file(full, ec) && fs::remove(full, ec) && !ec;
+}
+
+bool Vfs::rename_file(const std::string &from, const std::string &to)
+{
+    const std::string src = normalize_virtual_path(from);
+    const std::string dst = normalize_virtual_path(to);
+    fs::path src_full, dst_full;
+    if (src.empty() || dst.empty() || !impl_->resolve_writable(src, src_full) ||
+        !impl_->resolve_writable(dst, dst_full)) return false;
+#ifdef _WIN32
+    return ::MoveFileExW(src_full.c_str(), dst_full.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    std::error_code ec;
+    fs::rename(src_full, dst_full, ec);
+    return !ec;
+#endif
+}
+
+bool Vfs::writable_path(const std::string &virtual_path, std::string *resolved) const
+{
+    const std::string vpath = normalize_virtual_path(virtual_path);
+    fs::path full;
+    if (vpath.empty() || !impl_->resolve_writable(vpath, full)) return false;
+    if (resolved) *resolved = full.string();
+    return true;
 }
 
 std::vector<std::string> Vfs::list_files(const std::string &prefix) const

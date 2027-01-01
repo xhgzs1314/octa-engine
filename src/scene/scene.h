@@ -54,6 +54,7 @@ struct MeshRendererComponent {
 struct CameraComponent {
     f32 fov_deg = 55.0f;
     bool active = false;
+    bool use_rotation = false;
 };
 
 struct PointLightComponent {

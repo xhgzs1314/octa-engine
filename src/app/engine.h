@@ -67,7 +67,14 @@ public:
     void shutdown();
 
     bool load_cfg(const std::string &path);
-    bool save_cfg(const std::string &path) const;
+    bool save_cfg(const std::string &path, bool include_dynamic = false) const;
+    // C++ 原生多场景 API：创建即启用实体渲染并激活；切换/销毁同步编辑器绑定
+    scene::Scene *create_scene(const std::string &name);
+    scene::Scene *switch_scene(const std::string &name);
+    bool destroy_scene(const std::string &name);
+    // 场景实体渲染模式（初始 legacy 演示场景除外，新建场景默认启用）
+    void set_scene_renders_items(const std::string &name, bool enabled);
+    bool scene_renders_items(const std::string &name) const;
     bool load_scene(const std::string &path);
     bool save_scene(const std::string &path) const;
     bool load_layout(const std::string &path);
@@ -100,6 +107,8 @@ public:
     bool set_cube_world(const world::CubeWorld &world,
                         const std::vector<world::BakeLight> &lights = {});
     bool load_world_file(const std::string &path);
+    // cube_mat_<slot> 漫反射贴图：按 slot 绑定资源名（空名清除），供 forward cube 渲染消费
+    bool set_cube_slot_texture(u32 slot, const std::string &texture_name);
     bool bake_world_lightmaps(const world::BakeParams &params = {});
     bool rebuild_world_lighting(const std::vector<Aabb> &dirty_boxes);
     void set_dynamic_occluders(std::vector<Aabb> boxes);
@@ -118,6 +127,21 @@ public:
     // 每帧渲染：优先消费 .octascene 渲染列表，否则走 M5 HDR 多级 bloom 演示链
     bool run_frame(f32 time_sec, const script::FrameOutput *frame_out = nullptr,
                    u32 window_width = 0, u32 window_height = 0);
+
+    // 二次相机视角叠加：在默认 framebuffer 上以独立视锥渲染指定场景实体。
+    // 典型用途：第一人称视图模型（clear_depth_first=true 先只清深度）、后视镜。
+    // 须在 run_frame 之后、UI 渲染之前调用（延迟路径下不可用）。
+    struct SceneViewDesc {
+        std::string scene;          // 空则用当前活动场景
+        vec3 eye{};
+        vec3 target{};
+        f32 fov_deg = 55.0f;
+        f32 near_z = 0.1f;
+        f32 far_z = 100.0f;
+        bool clear_depth_first = false;
+        bool render_instances = false;
+    };
+    bool render_scene_view(const SceneViewDesc &desc, u32 width, u32 height);
 
     ConfigRegistry &config() { return config_; }
     CommandRegistry &commands() { return commands_; }
@@ -189,6 +213,7 @@ private:
     world::LightmapSet cube_lightmaps_;
     std::vector<rhi::TextureHandle> cube_lm_textures_;
     std::vector<rhi::TextureHandle> cube_dir_textures_;
+    std::vector<rhi::TextureHandle> cube_slot_textures_;
     std::vector<world::BakeLight> cube_lights_;
     render::CubeRenderStats last_cube_stats_;
     bool cube_active_ = false;

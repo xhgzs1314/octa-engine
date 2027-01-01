@@ -31,10 +31,13 @@ std::string PlatformGlyphProvider::family() const
 
 namespace {
 
-void fill_white_block(std::vector<u8> &atlas, u32 w)
+// 图集头部固定单元：实心白块 (0,0)-(8,8) 与四分之一圆角掩码 (8,0)-(40,32)
+constexpr u32 kMaskX = 8, kMaskY = 0, kMaskW = 32, kMaskH = 32;
+constexpr u32 kCursorStartX = 41, kCursorStartY = 1;
+
+void stamp_fixed_cells(std::vector<u8> &atlas, u32 w, u32 h)
 {
-    (void)w;
-    std::fill(atlas.begin(), atlas.end(), 0);
+    std::fill(atlas.begin(), atlas.end(), static_cast<u8>(0));
     for (u32 y = 0; y < 8; ++y) {
         for (u32 x = 0; x < 8; ++x) {
             const std::size_t i = (static_cast<std::size_t>(y) * w + x) * 4;
@@ -44,6 +47,25 @@ void fill_white_block(std::vector<u8> &atlas, u32 w)
             atlas[i + 3] = 255;
         }
     }
+    // 圆盘锚定在掩码单元右下角，1px 平滑边缘供线性过滤
+    const f32 cx = static_cast<f32>(kMaskX + kMaskW);
+    const f32 cy = static_cast<f32>(kMaskY + kMaskH);
+    const f32 r = static_cast<f32>(kMaskW);
+    for (u32 y = kMaskY; y < kMaskY + kMaskH; ++y) {
+        for (u32 x = kMaskX; x < kMaskX + kMaskW; ++x) {
+            const f32 dx = static_cast<f32>(x) + 0.5f - cx;
+            const f32 dy = static_cast<f32>(y) + 0.5f - cy;
+            const f32 d = std::sqrt(dx * dx + dy * dy);
+            const f32 a = std::max(0.0f, std::min(1.0f, r + 0.5f - d));
+            if (a <= 0.0f) continue;
+            const std::size_t i = (static_cast<std::size_t>(y) * w + x) * 4;
+            atlas[i] = 255;
+            atlas[i + 1] = 255;
+            atlas[i + 2] = 255;
+            atlas[i + 3] = static_cast<u8>(a * 255.0f + 0.5f);
+        }
+    }
+    (void)h;
 }
 
 void tofu_bitmap(u32 px, platform::GlyphBitmap &out)
@@ -110,9 +132,9 @@ bool UiFont::init(const UiFontDesc &desc, std::unique_ptr<GlyphProvider> provide
     atlas_w_ = 256;
     atlas_h_ = 256;
     atlas_.assign(static_cast<std::size_t>(atlas_w_) * atlas_h_ * 4, 0);
-    fill_white_block(atlas_, atlas_w_);
-    cursor_x_ = 9;
-    cursor_y_ = 1;
+    stamp_fixed_cells(atlas_, atlas_w_, atlas_h_);
+    cursor_x_ = kCursorStartX;
+    cursor_y_ = kCursorStartY;
     row_h_ = 0;
     atlas_version_ = 1;
     cache_.clear();
@@ -145,9 +167,9 @@ void UiFont::set_provider(std::unique_ptr<GlyphProvider> provider)
     atlas_w_ = 256;
     atlas_h_ = 256;
     atlas_.assign(static_cast<std::size_t>(atlas_w_) * atlas_h_ * 4, 0);
-    fill_white_block(atlas_, atlas_w_);
-    cursor_x_ = 9;
-    cursor_y_ = 1;
+    stamp_fixed_cells(atlas_, atlas_w_, atlas_h_);
+    cursor_x_ = kCursorStartX;
+    cursor_y_ = kCursorStartY;
     row_h_ = 0;
     ++atlas_version_;
     for (u32 cp = 32; cp < 127; ++cp) glyph(cp);
@@ -170,16 +192,16 @@ bool UiFont::grow(u32 need_w, u32 need_h)
 bool UiFont::repack()
 {
     atlas_.assign(static_cast<std::size_t>(atlas_w_) * atlas_h_ * 4, 0);
-    fill_white_block(atlas_, atlas_w_);
-    cursor_x_ = 9;
-    cursor_y_ = 1;
+    stamp_fixed_cells(atlas_, atlas_w_, atlas_h_);
+    cursor_x_ = kCursorStartX;
+    cursor_y_ = kCursorStartY;
     row_h_ = 0;
     for (auto &kv : cache_) {
         Cached &c = kv.second;
         const u32 cw = c.w + 2;
         const u32 ch = c.h + 2;
         if (cursor_x_ + cw > atlas_w_) {
-            cursor_x_ = 9;
+            cursor_x_ = kCursorStartX;
             cursor_y_ += row_h_;
             row_h_ = 0;
         }
@@ -188,10 +210,11 @@ bool UiFont::repack()
         c.y = cursor_y_;
         const f32 w = static_cast<f32>(atlas_w_);
         const f32 h = static_cast<f32>(atlas_h_);
-        c.g.u0 = (static_cast<f32>(c.x + 1) + 0.5f) / w;
-        c.g.v0 = (static_cast<f32>(c.y + 1) + 0.5f) / h;
-        c.g.u1 = (static_cast<f32>(c.x + c.w) + 0.5f) / w;
-        c.g.v1 = (static_cast<f32>(c.y + c.h) + 0.5f) / h;
+        // 边到边精确映射：绘制 1:1 时四边形覆盖全部字形纹素
+        c.g.u0 = static_cast<f32>(c.x + 1) / w;
+        c.g.v0 = static_cast<f32>(c.y + 1) / h;
+        c.g.u1 = static_cast<f32>(c.x + c.w) / w;
+        c.g.v1 = static_cast<f32>(c.y + c.h) / h;
         for (u32 y = 0; y < c.h; ++y) {
             for (u32 x = 0; x < c.w; ++x) {
                 const std::size_t ai = (static_cast<std::size_t>(c.y + 1 + y) * atlas_w_ +
@@ -209,28 +232,29 @@ bool UiFont::repack()
     return true;
 }
 
-bool UiFont::insert(u32 codepoint, platform::GlyphBitmap bm)
+bool UiFont::insert(u32 codepoint, u32 pixel_size, platform::GlyphBitmap bm)
 {
-    const f32 s = em_height_ / static_cast<f32>(raster_px_);
     Cached c;
     c.g.valid = true;
-    c.g.advance = std::max(1.0f, static_cast<f32>(bm.advance > 0 ? bm.advance : raster_px_ / 2)) * s;
+    c.g.advance = std::max(1.0f, static_cast<f32>(bm.advance > 0 ? bm.advance
+                                                                 : pixel_size / 2));
     if (bm.width == 0 || bm.height == 0) {
         c.g.width = c.g.advance;
-        c.g.height = line_height_;
+        c.g.height = static_cast<f32>(pixel_size);
         c.g.offset_x = 0;
         c.g.offset_y = 0;
+        // 透明保留区采样点（x<8、y>40 的左列区域无内容）
         const f32 u = 0.5f / static_cast<f32>(atlas_w_);
-        const f32 v = 9.5f / static_cast<f32>(atlas_h_);
-        c.g.u0 = c.g.v0 = c.g.u1 = c.g.v1 = u;
+        const f32 v = static_cast<f32>(kCursorStartY + 34) / static_cast<f32>(atlas_h_);
+        c.g.u0 = c.g.u1 = u;
         c.g.v0 = c.g.v1 = v;
-        cache_.emplace(codepoint, std::move(c));
+        cache_.emplace(cache_key(codepoint, pixel_size), std::move(c));
         return true;
     }
     const u32 cw = bm.width + 2;
     const u32 ch = bm.height + 2;
     if (cursor_x_ + cw > atlas_w_) {
-        cursor_x_ = 9;
+        cursor_x_ = kCursorStartX;
         cursor_y_ += row_h_;
         row_h_ = 0;
     }
@@ -242,14 +266,14 @@ bool UiFont::insert(u32 codepoint, platform::GlyphBitmap bm)
     c.alpha = std::move(bm.alpha);
     const f32 w = static_cast<f32>(atlas_w_);
     const f32 h = static_cast<f32>(atlas_h_);
-    c.g.u0 = (static_cast<f32>(c.x + 1) + 0.5f) / w;
-    c.g.v0 = (static_cast<f32>(c.y + 1) + 0.5f) / h;
-    c.g.u1 = (static_cast<f32>(c.x + c.w) + 0.5f) / w;
-    c.g.v1 = (static_cast<f32>(c.y + c.h) + 0.5f) / h;
-    c.g.width = static_cast<f32>(bm.width) * s;
-    c.g.height = static_cast<f32>(bm.height) * s;
-    c.g.offset_x = static_cast<f32>(bm.offset_x) * s;
-    c.g.offset_y = static_cast<f32>(bm.offset_y) * s;
+    c.g.u0 = static_cast<f32>(c.x + 1) / w;
+    c.g.v0 = static_cast<f32>(c.y + 1) / h;
+    c.g.u1 = static_cast<f32>(c.x + c.w) / w;
+    c.g.v1 = static_cast<f32>(c.y + c.h) / h;
+    c.g.width = static_cast<f32>(bm.width);
+    c.g.height = static_cast<f32>(bm.height);
+    c.g.offset_x = static_cast<f32>(bm.offset_x);
+    c.g.offset_y = static_cast<f32>(bm.offset_y);
     for (u32 y = 0; y < c.h; ++y) {
         for (u32 x = 0; x < c.w; ++x) {
             const std::size_t ai = (static_cast<std::size_t>(c.y + 1 + y) * atlas_w_ +
@@ -263,34 +287,62 @@ bool UiFont::insert(u32 codepoint, platform::GlyphBitmap bm)
     cursor_x_ += cw;
     row_h_ = std::max(row_h_, ch);
     ++atlas_version_;
-    cache_.emplace(codepoint, std::move(c));
+    cache_.emplace(cache_key(codepoint, pixel_size), std::move(c));
     return true;
 }
 
 const UiGlyph *UiFont::glyph(u32 codepoint)
 {
+    return glyph(codepoint, raster_px_);
+}
+
+const UiGlyph *UiFont::glyph(u32 codepoint, u32 pixel_size)
+{
     if (!initialized_) return nullptr;
-    const auto it = cache_.find(codepoint);
+    pixel_size = std::max(8u, std::min(128u, pixel_size));
+    const u64 key = cache_key(codepoint, pixel_size);
+    const auto it = cache_.find(key);
     if (it != cache_.end()) return &it->second.g;
     platform::GlyphBitmap bm;
-    bool ok = provider_ && provider_->rasterize(codepoint, raster_px_, bm);
-    if (!ok) ok = builtin_bitmap(codepoint, raster_px_, bm);
+    bool ok = provider_ && provider_->rasterize(codepoint, pixel_size, bm);
+    if (!ok) ok = builtin_bitmap(codepoint, pixel_size, bm);
     if (!ok && codepoint >= 32 && codepoint != kUtf8Replacement) {
         ok = true;
-        tofu_bitmap(raster_px_, bm);
+        tofu_bitmap(pixel_size, bm);
     }
     if (!ok) return nullptr;
-    return insert(codepoint, std::move(bm)) ? &cache_.find(codepoint)->second.g : nullptr;
+    return insert(codepoint, pixel_size, std::move(bm))
+        ? &cache_.find(key)->second.g
+        : nullptr;
+}
+
+u32 UiFont::pixel_size_for(f32 scale) const
+{
+    const f32 px = em_height_ * std::max(0.05f, scale);
+    return std::max(8u, std::min(128u, static_cast<u32>(std::lround(px))));
+}
+
+bool UiFont::mask_uv(f32 &u0, f32 &v0, f32 &u1, f32 &v1) const
+{
+    if (!initialized_) return false;
+    const f32 w = static_cast<f32>(atlas_w_);
+    const f32 h = static_cast<f32>(atlas_h_);
+    u0 = static_cast<f32>(kMaskX) / w;
+    v0 = static_cast<f32>(kMaskY) / h;
+    u1 = static_cast<f32>(kMaskX + kMaskW) / w;
+    v1 = static_cast<f32>(kMaskY + kMaskH) / h;
+    return true;
 }
 
 f32 UiFont::text_width(const char *text, f32 scale)
 {
     if (!initialized_ || !text || scale <= 0.0f) return 0.0f;
+    const u32 px = pixel_size_for(scale);
     f32 w = 0.0f;
     for (const char *p = text; *p;) {
         const u32 cp = utf8_decode(p);
-        const UiGlyph *g = glyph(cp);
-        w += (g ? g->advance : em_height_) * scale;
+        const UiGlyph *g = glyph(cp, px);
+        w += g ? g->advance : static_cast<f32>(px);
     }
     return w;
 }

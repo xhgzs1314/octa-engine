@@ -68,6 +68,9 @@ CONFIG_TEST_HDR = src/core/cfg_doc.h src/core/config.h src/config/hot_reload.h s
 I18N_TEST_OUT = bin/i18n_test.exe
 I18N_TEST_SRC = test/i18n_test.cpp src/i18n/localization.cpp src/config/ui_layout.cpp src/core/cfg_doc.cpp src/core/config.cpp src/core/log.cpp src/editor/font.cpp src/editor/ui.cpp src/platform/win32_font.cpp src/platform/win32_window.cpp src/platform/paths.cpp src/platform/filesystem.cpp src/rhi/gl/gl_device.cpp src/rhi/gl/gl_loader.cpp
 I18N_TEST_HDR = src/i18n/localization.h src/config/ui_layout.h src/core/utf8.h src/editor/font.h src/editor/ui.h src/platform/font.h src/rhi/rhi.h
+ENGINE_OPT_TEST_OUT = bin/engine_opt_test.exe
+ENGINE_OPT_TEST_SRC = test/engine_opt_test.cpp
+ENGINE_OPT_TEST_HDR = src/core/config.h src/resource/md2_loader.h src/resource/obj_loader.h src/resource/resource_registry.h src/world/bih.h src/world/character.h src/app/engine.h src/platform/window.h
 BRIDGE_OUT = bin/octa_bridge.dll
 QOT_SRC = assets/scripts/scene.qot
 QOT_GEN = build/scene_gen.cpp
@@ -76,7 +79,7 @@ QOT_ALT_SRC = assets/scripts/scene_alt.qot
 QOT_ALT_GEN = build/scene_alt_gen.cpp
 QOT_ALT_OUT = bin/scene_module_alt.dll
 
-.PHONY: all clean clean-all modules config minimal module-rhi security-test gameplay-test net-test texcodec-test platform-test audio-test parse-test video-test particle-test config-test i18n-test
+.PHONY: all clean clean-all modules config minimal module-rhi security-test gameplay-test net-test texcodec-test platform-test audio-test parse-test video-test particle-test config-test i18n-test engine-opt-test
 
 ifeq ($(OCTA_FULL_BUILD),1)
 all: $(OCTA_LIBS) $(BRIDGE_OUT) $(if $(filter 1,$(OCTA_WITH_QOT)),$(QOT_GEN) $(QOT_OUT) $(QOT_ALT_GEN) $(QOT_ALT_OUT)) $(LIB) $(OUT) $(CPP_DEMO_OUT) $(MINIMAL_OUT)
@@ -194,6 +197,11 @@ i18n-test: $(I18N_TEST_SRC) $(I18N_TEST_HDR)
 	@if not exist bin mkdir bin
 	$(CXX) $(CXXFLAGS) $(I18N_TEST_SRC) -lopengl32 -lgdi32 -luser32 -o "$(subst /,\,$(I18N_TEST_OUT))"
 
+# 优化轮独立测试（配置动态键/资源别名/OBJ/MD2 clip/碰撞/场景 API）：不进入 all，不碰 --verify
+engine-opt-test: $(ENGINE_OPT_TEST_SRC) $(ENGINE_OPT_TEST_HDR) $(LIB)
+	@if not exist bin mkdir bin
+	$(CXX) $(CXXFLAGS) $(ENGINE_OPT_TEST_SRC) $(LIB) $(LDFLAGS) -o "$(subst /,\,$(ENGINE_OPT_TEST_OUT))"
+
 clean:
 	@if exist "$(subst /,\,$(OUT))" del /q "$(subst /,\,$(OUT))"
 	@if exist "$(subst /,\,$(CPP_DEMO_OUT))" del /q "$(subst /,\,$(CPP_DEMO_OUT))"
@@ -209,6 +217,7 @@ clean:
 	@if exist "$(subst /,\,$(PARTICLE_TEST_OUT))" del /q "$(subst /,\,$(PARTICLE_TEST_OUT))"
 	@if exist "$(subst /,\,$(CONFIG_TEST_OUT))" del /q "$(subst /,\,$(CONFIG_TEST_OUT))"
 	@if exist "$(subst /,\,$(I18N_TEST_OUT))" del /q "$(subst /,\,$(I18N_TEST_OUT))"
+	@if exist "$(subst /,\,$(ENGINE_OPT_TEST_OUT))" del /q "$(subst /,\,$(ENGINE_OPT_TEST_OUT))"
 	@if exist "$(subst /,\,$(BRIDGE_OUT))" del /q "$(subst /,\,$(BRIDGE_OUT))"
 	@if exist "$(subst /,\,$(QOT_OUT))" del /q "$(subst /,\,$(QOT_OUT))"
 	@if exist "$(subst /,\,$(QOT_ALT_OUT))" del /q "$(subst /,\,$(QOT_ALT_OUT))"

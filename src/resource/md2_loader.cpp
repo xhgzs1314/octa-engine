@@ -4,6 +4,7 @@
 #include "resource/binary_reader.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 
 namespace octa::resource {
@@ -86,34 +87,48 @@ bool read_md2_frame(BinaryReader &r, const Md2Header &h, u32 frame_index,
     return true;
 }
 
-}  // namespace
-
-bool md2_info(const std::vector<u8> &bytes, u32 &frame_count, u32 &vertex_count,
-              u32 &triangle_count)
+std::string clip_name_from_frame(const char *name, std::size_t max_len)
 {
-    BinaryReader r(bytes.data(), bytes.size());
-    Md2Header h;
-    if (!read_md2_header(r, h)) return false;
-    frame_count = h.num_frames;
-    vertex_count = h.num_xyz;
-    triangle_count = h.num_tris;
-    return true;
+    std::size_t len = 0;
+    while (len < max_len && name[len] != '\0') ++len;
+    while (len > 0 && std::isspace(static_cast<unsigned char>(name[len - 1]))) --len;
+    std::size_t start = 0;
+    while (start < len && std::isspace(static_cast<unsigned char>(name[start]))) ++start;
+    const std::string raw(name + start, len - start);
+    if (raw.empty()) return "default";
+    std::size_t cut = raw.size();
+    while (cut > 0 && std::isdigit(static_cast<unsigned char>(raw[cut - 1]))) --cut;
+    while (cut > 0 && (raw[cut - 1] == '_' || raw[cut - 1] == '-' || raw[cut - 1] == '.' ||
+                       std::isspace(static_cast<unsigned char>(raw[cut - 1])))) {
+        --cut;
+    }
+    if (cut == 0) return raw;
+    return raw.substr(0, cut);
 }
 
-bool load_md2(const std::vector<u8> &bytes, f32 frame, MeshData &out,
-              const std::string &vslot_name)
+bool load_md2_impl(const std::vector<u8> &bytes, f32 frame, u32 wrap_begin, u32 wrap_count,
+                   MeshData &out, const std::string &vslot_name)
 {
     BinaryReader r(bytes.data(), bytes.size());
     Md2Header h;
     if (!read_md2_header(r, h)) return false;
     if (!std::isfinite(frame)) return false;
+    if (wrap_count == 0 || wrap_begin >= h.num_frames ||
+        wrap_count > h.num_frames - wrap_begin) {
+        return false;
+    }
 
-    const i32 f = static_cast<i32>(std::floor(frame));
-    const u32 f0 = static_cast<u32>(((f % static_cast<i32>(h.num_frames)) +
-                                     static_cast<i32>(h.num_frames)) %
-                                    static_cast<i32>(h.num_frames));
-    const u32 f1 = h.num_frames > 1 ? (f0 + 1) % h.num_frames : f0;
-    const f32 t = h.num_frames > 1 ? clampf(frame - std::floor(frame), 0.0f, 1.0f) : 0.0f;
+    // frame 为区间内相对帧号：floor 后按 wrap_count 循环，片段之间插值限制在同一区间
+    const f64 local = static_cast<f64>(frame);
+    const f64 floored = std::floor(local);
+    const f32 t = wrap_count > 1 ? clampf(static_cast<f32>(local - floored), 0.0f, 1.0f) : 0.0f;
+    const i64 fi = static_cast<i64>(floored);
+    auto wrap_index = [&](i64 v) -> u32 {
+        const i64 m = v % static_cast<i64>(wrap_count);
+        return wrap_begin + static_cast<u32>(m < 0 ? m + wrap_count : m);
+    };
+    const u32 f0 = wrap_index(fi);
+    const u32 f1 = wrap_count > 1 ? wrap_index(fi + 1) : f0;
 
     std::vector<vec3> pos0, pos1, normals;
     std::vector<u8> ni0, ni1;
@@ -193,6 +208,68 @@ bool load_md2(const std::vector<u8> &bytes, f32 frame, MeshData &out,
     result.submeshes.push_back({vslot_name, 0, static_cast<u32>(result.indices.size())});
     out = std::move(result);
     return true;
+}
+
+}  // namespace
+
+bool md2_info(const std::vector<u8> &bytes, u32 &frame_count, u32 &vertex_count,
+              u32 &triangle_count)
+{
+    BinaryReader r(bytes.data(), bytes.size());
+    Md2Header h;
+    if (!read_md2_header(r, h)) return false;
+    frame_count = h.num_frames;
+    vertex_count = h.num_xyz;
+    triangle_count = h.num_tris;
+    return true;
+}
+
+bool md2_clips(const std::vector<u8> &bytes, std::vector<FrameClip> &out)
+{
+    out.clear();
+    BinaryReader r(bytes.data(), bytes.size());
+    Md2Header h;
+    if (!read_md2_header(r, h)) return false;
+    std::string current;
+    for (u32 f = 0; f < h.num_frames; ++f) {
+        const u64 ofs = static_cast<u64>(h.ofs_frames) + static_cast<u64>(f) * h.framesize;
+        if (!r.seek(static_cast<std::size_t>(ofs))) {
+            out.clear();
+            return false;
+        }
+        f32 scale[3], translate[3];
+        for (int i = 0; i < 3; ++i) if (!r.read_f32(scale[i])) { out.clear(); return false; }
+        for (int i = 0; i < 3; ++i) if (!r.read_f32(translate[i])) { out.clear(); return false; }
+        u8 raw_name[16];
+        if (!r.read_bytes(raw_name, 16)) {
+            out.clear();
+            return false;
+        }
+        const std::string clip = clip_name_from_frame(reinterpret_cast<const char *>(raw_name), 16);
+        if (!out.empty() && clip == current) {
+            ++out.back().frame_count;
+        } else {
+            current = clip;
+            out.push_back(FrameClip{clip, f, 1});
+        }
+    }
+    return !out.empty();
+}
+
+bool load_md2(const std::vector<u8> &bytes, f32 frame, MeshData &out,
+              const std::string &vslot_name)
+{
+    BinaryReader r(bytes.data(), bytes.size());
+    Md2Header h;
+    if (!read_md2_header(r, h)) return false;
+    return load_md2_impl(bytes, frame, 0, h.num_frames, out, vslot_name);
+}
+
+bool load_md2_clip(const std::vector<u8> &bytes, const FrameClip &clip, f32 frame,
+                   MeshData &out, const std::string &vslot_name)
+{
+    if (clip.frame_count == 0) return false;
+    return load_md2_impl(bytes, frame, clip.start_frame, clip.frame_count, out, vslot_name);
 }
 
 }  // namespace octa::resource

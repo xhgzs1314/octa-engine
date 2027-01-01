@@ -47,6 +47,7 @@ MODULES = {
     ],
     "world": [
         "src/world/bih.cpp",
+        "src/world/character.cpp",
         "src/world/cube_world.cpp",
         "src/world/frustum.cpp",
         "src/world/lightmap.cpp",
@@ -57,6 +58,7 @@ MODULES = {
     "resource": [
         "src/resource/animated_mesh.cpp",
         "src/resource/animation.cpp",
+        "src/resource/bsp_loader.cpp",
         "src/resource/image.cpp",
         "src/resource/iqm_loader.cpp",
         "src/resource/md2_loader.cpp",

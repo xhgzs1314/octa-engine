@@ -23,6 +23,8 @@ struct AnimatedMeshData {
     std::vector<SkinWeight> weights;
     Skeleton skeleton;
     std::vector<AnimationClip> clips;
+    // 顶点关键帧格式（MD2）的帧名分段 clip；time 以帧号计
+    std::vector<FrameClip> frame_clips;
     u32 frame_count = 0;
     f32 frame_fps = 24.0f;
     bool has_skeleton = false;
@@ -31,7 +33,8 @@ struct AnimatedMeshData {
 };
 
 bool load_animated_mesh(AnimFormat fmt, const std::vector<u8> &bytes, AnimatedMeshData &out);
-// clip_name 为空时取第一个片段；骨骼格式 time 单位为秒，顶点关键帧格式 time 单位为帧号
+// clip_name 为空时取第一个片段；骨骼格式 time 单位为秒，顶点关键帧格式 time 单位为帧号。
+// MD2 支持按帧名分段 clip：未知 clip 名返回 false，帧号在 clip 区间内循环插值。
 bool sample_animated_mesh(const AnimatedMeshData &anim, const std::string &clip_name,
                           f32 time, MeshData &out, bool dual_quat = true);
 

@@ -30,9 +30,35 @@ Scene::Scene(resource::ResourceRegistry &registry) : registry_(registry)
                 const resource::AnimatedMeshResource *res =
                     registry_.find_animated_mesh(a.mesh_name);
                 if (!res) return;
+                const resource::AnimatedMeshData &data = res->data;
                 a.time += dt * a.speed;
-                if (!res->data.clips.empty()) {
-                    const f32 dur = res->data.clips[0].duration;
+                std::string sample_clip = a.clip;
+                f32 sample_time = a.time;
+                if (!data.frame_clips.empty()) {
+                    // 顶点关键帧格式（MD2）：显式 clip 时按秒换算帧号并在 clip 区间循环；
+                    // 未指定 clip 时保持旧时间单位（帧号）与全局采样语义
+                    if (!a.clip.empty()) {
+                        const resource::FrameClip *clip = nullptr;
+                        for (const resource::FrameClip &c : data.frame_clips) {
+                            if (c.name == a.clip) { clip = &c; break; }
+                        }
+                        if (clip) {
+                            const f32 fps = data.frame_fps > 0.0f ? data.frame_fps : 10.0f;
+                            const f32 dur = static_cast<f32>(clip->frame_count) / fps;
+                            if (dur > 0.0f && a.loop) {
+                                a.time = std::fmod(std::max(a.time, 0.0f), dur);
+                            } else if (dur > 0.0f) {
+                                a.time = clampf(a.time, 0.0f, dur);
+                            }
+                            sample_clip = clip->name;
+                            sample_time = a.time * fps;
+                        }
+                    } else {
+                        sample_clip.clear();
+                        sample_time = a.time;
+                    }
+                } else if (!data.clips.empty()) {
+                    const f32 dur = data.clips[0].duration;
                     if (dur > 0.0f && a.loop) {
                         a.time = std::fmod(std::max(a.time, 0.0f), dur);
                     } else if (dur > 0.0f) {
@@ -40,7 +66,8 @@ Scene::Scene(resource::ResourceRegistry &registry) : registry_(registry)
                     }
                 }
                 if (updated.insert(a.mesh_name).second) {
-                    registry_.update_animated_mesh(a.mesh_name, a.clip, a.time, a.dual_quat);
+                    registry_.update_animated_mesh(a.mesh_name, sample_clip, sample_time,
+                                                   a.dual_quat);
                 }
             });
         },

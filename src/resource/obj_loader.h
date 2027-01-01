@@ -2,6 +2,7 @@
 
 #include "core/math.h"
 #include "core/types.h"
+#include "rhi/rhi.h"
 #include "world/bih.h"
 
 #include <cstddef>
@@ -20,6 +21,8 @@ struct VSlot {
     // M9 延迟/法线：可选法线贴图路径与强度（RGB = normal*0.5+0.5 切线空间）
     std::string normal_map = "";
     f32 normal_strength = 1.0f;
+    rhi::TextureWrap wrap_u = rhi::TextureWrap::Repeat;
+    rhi::TextureWrap wrap_v = rhi::TextureWrap::ClampToEdge;
 };
 
 struct Submesh {

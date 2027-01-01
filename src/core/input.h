@@ -87,6 +87,16 @@ public:
         mouse_pos_valid_ = true;
     }
 
+    // 指针锁定模式：平台直接注入相对位移（不依赖绝对坐标）
+    void on_mouse_delta(f32 dx, f32 dy)
+    {
+        mouse_delta_x_ += dx;
+        mouse_delta_y_ += dy;
+    }
+
+    // 切换指针锁定/失焦后使下一次绝对鼠标坐标重新建立基线
+    void invalidate_mouse_position() { mouse_pos_valid_ = false; }
+
     void on_mouse_wheel(f32 delta) { wheel_delta_ += delta; }
 
     bool key_down(int key) const { return valid_key(key) && key_down_[key]; }

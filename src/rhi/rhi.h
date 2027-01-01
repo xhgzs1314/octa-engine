@@ -201,6 +201,8 @@ public:
 
     virtual void set_viewport(u32 x, u32 y, u32 width, u32 height) = 0;
     virtual void clear(f32 r, f32 g, f32 b, f32 a) = 0;
+    // 仅清除深度缓冲（颜色保留）；用于同一 framebuffer 上的二次相机视角叠加
+    virtual bool clear_depth() = 0;
 
     virtual void bind_pipeline(PipelineHandle h) = 0;
     // 配置 pipeline 中 instance_divisor == 0 的顶点属性（顶点流）

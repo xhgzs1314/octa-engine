@@ -50,6 +50,15 @@ struct BihHit {
     vec3 normal{};
 };
 
+// 球体沿方向扫掠的最近接触结果（连续扫掠，不穿透薄面）
+struct SphereCastHit {
+    bool hit = false;
+    f32 dist = 0.0f;      // 球心沿 dir 的位移
+    u32 tri_index = 0;
+    vec3 point{};         // 三角面上的接触点
+    vec3 normal{};        // 由三角面指向球心的接触法线（用于滑动）
+};
+
 // 参考 BIH 思路独立实现：最长轴中点划分、外部顶点步长访问、迭代射线遍历、按方向排序子节点。
 // 使用 std::vector 与显式节点/三角顺序数组，无全局状态。
 class Bih {
@@ -70,6 +79,9 @@ public:
     // 求最近命中（返回 true 并填充 hit）
     bool raycast(const BihMeshView &mesh, const Ray &ray, f32 max_dist, BihCull cull,
                  BihHit &hit) const;
+    // 球体连续扫掠求最早接触（支持起点已重叠返回 dist=0）
+    bool sphere_cast(const BihMeshView &mesh, const vec3 &origin, f32 radius, const vec3 &dir,
+                     f32 max_dist, BihCull cull, SphereCastHit &hit) const;
     // 粗剔除：给定世界球（可由变换后的包围盒导出）是否可能命中任何几何
     bool may_intersect_sphere(const vec3 &center, f32 radius) const;
 

@@ -44,7 +44,12 @@ class ConfigRegistry {
 public:
     bool register_var(const VarDesc &desc);
     // 运行时按文本推断类型注册动态键（已存在时不覆盖）；用于游戏自有配置项免改引擎源码
-    bool register_dynamic(const char *name, const char *value);
+    bool register_dynamic(const char *name, const char *value,
+                          VarFlags flags = VarFlags::Dynamic);
+    // 显式声明类型的动态键；同名动态键可在类型/范围不同时升级并保留兼容的当前值
+    bool register_dynamic(const char *name, VarType type, const char *default_value,
+                          f64 min_val = -1e30, f64 max_val = 1e30,
+                          VarFlags flags = VarFlags::Dynamic);
     bool is_dynamic(const char *name) const;
     bool exists(const char *name) const;
     VarType type(const char *name) const;
@@ -80,7 +85,8 @@ public:
     void set_batch_persist(bool enabled);
     bool batch_persist() const { return batch_persist_; }
 
-    bool write_cfg(const char *path) const;
+    // include_dynamic=true 时同时写出全部 Dynamic 变量（含未标 Persist 的）
+    bool write_cfg(const char *path, bool include_dynamic = false) const;
     // 两阶段提交：全量解析与校验通过后才写入，任一错误不留半更新状态
     bool exec_cfg(const char *path);
     bool exec_cfg_text(const char *text, const char *source = "<memory>",
@@ -102,6 +108,7 @@ private:
     struct Var {
         VarDesc desc;
         std::string name;
+        std::string default_str;
         std::string str_value;
         f64 num_value = 0.0;
         bool dirty = false;
@@ -111,6 +118,7 @@ private:
     const Var *find(const char *name) const;
     bool set_num(Var &v, f64 value);
     void notify_change(Var &v);
+    bool register_dynamic_desc(VarDesc desc, const std::string &default_text);
 
     std::vector<Var> vars_;
     std::vector<std::vector<std::pair<std::string, std::string>>> override_stack_;

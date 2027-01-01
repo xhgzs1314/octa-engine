@@ -334,12 +334,10 @@ void Engine::register_commands()
             out = "scene exists: " + args[1];
             return false;
         }
-        if (!e->scene_manager_->create_scene(args[1]) ||
-            !e->scene_manager_->set_active(args[1])) {
+        if (!e->create_scene(args[1])) {
             out = "failed to create scene: " + args[1];
             return false;
         }
-        e->set_scene_items_mode(args[1], true);
         e->rebind_editor();
         out = args[1];
         log(LogLevel::Info, "scene.create: active scene '%s'", args[1].c_str());
@@ -359,13 +357,14 @@ void Engine::register_commands()
     add("scene.destroy", "s", [](const std::vector<std::string> &args, void *user,
                                  std::string &out) {
         auto *e = static_cast<Engine *>(user);
-        if (!e->scene_manager_ || !e->scene_manager_->destroy_scene(args[1])) {
+        if (!e->scene_manager_ || !e->scene_manager_->find_scene(args[1])) {
             out = "failed to destroy scene: " + args[1];
             return false;
         }
-        e->scene_editors_.erase(args[1]);
-        e->scene_items_mode_.erase(args[1]);
-        e->rebind_editor();
+        if (!e->destroy_scene(args[1])) {
+            out = "failed to destroy scene: " + args[1];
+            return false;
+        }
         out = args[1];
         return true;
     });
@@ -593,7 +592,8 @@ bool Engine::active_scene_items_mode() const
 {
     if (!scene_manager_ || !scene_manager_->has_active()) return false;
     auto it = scene_items_mode_.find(scene_manager_->active_name());
-    return it == scene_items_mode_.end() ? false : it->second;
+    // 未显式登记的场景默认实体渲染；legacy 演示场景（main）在 init 时显式登记为 false
+    return it == scene_items_mode_.end() ? true : it->second;
 }
 
 void Engine::mark_active_scene_edited()
@@ -710,9 +710,57 @@ bool Engine::load_cfg(const std::string &path)
     return config_.exec_cfg(path.c_str());
 }
 
-bool Engine::save_cfg(const std::string &path) const
+bool Engine::save_cfg(const std::string &path, bool include_dynamic) const
 {
-    return config_.write_cfg(path.c_str());
+    return config_.write_cfg(path.c_str(), include_dynamic);
+}
+
+scene::Scene *Engine::create_scene(const std::string &name)
+{
+    if (!scene_manager_ || name.empty()) return nullptr;
+    if (scene_manager_->find_scene(name)) return nullptr;
+    scene::Scene *scene = scene_manager_->create_scene(name);
+    if (!scene) return nullptr;
+    set_scene_items_mode(name, true);
+    scene_manager_->set_active(name);
+    rebind_editor();
+    return scene;
+}
+
+scene::Scene *Engine::switch_scene(const std::string &name)
+{
+    if (!scene_manager_) return nullptr;
+    scene::Scene *scene = scene_manager_->set_active(name);
+    if (!scene) return nullptr;
+    rebind_editor();
+    return scene;
+}
+
+bool Engine::destroy_scene(const std::string &name)
+{
+    if (!scene_manager_ || !scene_manager_->destroy_scene(name)) return false;
+    scene_editors_.erase(name);
+    scene_items_mode_.erase(name);
+    rebind_editor();
+    return true;
+}
+
+void Engine::set_scene_renders_items(const std::string &name, bool enabled)
+{
+    if (enabled && scene_manager_ && scene_manager_->find_scene(name)) {
+        // 首次启用场景时同步绑定编辑器，保持与原命令行为一致
+        rebind_editor();
+    }
+    set_scene_items_mode(name, enabled);
+}
+
+bool Engine::scene_renders_items(const std::string &name) const
+{
+    auto it = scene_items_mode_.find(name);
+    if (it != scene_items_mode_.end()) return it->second;
+    // 未显式登记的场景（SceneManager 直接创建的）默认走实体渲染链；
+    // 初始 main 会在 init_graphics 显式登记为 false 走 legacy 演示链。
+    return scene_manager_ && scene_manager_->find_scene(name) != nullptr;
 }
 
 bool Engine::load_scene(const std::string &path)
@@ -942,6 +990,7 @@ bool Engine::set_cube_world(const world::CubeWorld &world,
         destroy_textures(*device_, cube_lm_textures_);
         destroy_textures(*device_, cube_dir_textures_);
     }
+    cube_slot_textures_.clear();
     visibility_.reset(new world::VisibilityScheduler());
     if (device_) visibility_->init(*device_, 32, 8, 2);
     cube_active_ = true;
@@ -987,6 +1036,22 @@ bool Engine::load_world_file(const std::string &path)
                                      cube_lights_.empty() ? vec3{} : cube_lights_[0].dir});
     }
     return true;
+}
+
+bool Engine::set_cube_slot_texture(u32 slot, const std::string &texture_name)
+{
+    if (!device_ || !graphics_ready_) return false;
+    if (slot >= 4096) return false;
+    if (cube_slot_textures_.size() <= slot) cube_slot_textures_.resize(slot + 1, kInvalidHandle);
+    rhi::TextureHandle handle = kInvalidHandle;
+    if (!texture_name.empty()) {
+        const resource::TextureResource *tex =
+            resources().get_or_load_texture(texture_name, texture_name);
+        if (tex) handle = tex->handle;
+    }
+    // 句柄由 ResourceRegistry 统一管理与销毁，此处仅缓存引用
+    cube_slot_textures_[slot] = handle;
+    return texture_name.empty() || handle != kInvalidHandle;
 }
 
 bool Engine::bake_world_lightmaps(const world::BakeParams &params)
@@ -1093,7 +1158,16 @@ bool Engine::run_frame(f32 time_sec, const script::FrameOutput *frame_out,
         if (cam && cam->active) {
             fov = cam->fov_deg;
             const auto *tr = cscene.world().get<scene::Transform>(id);
-            if (tr) eye = tr->position;
+            if (tr) {
+                eye = tr->position;
+                if (cam->use_rotation) {
+                    const f32 y = radians(tr->rotation_deg.y);
+                    const f32 p = radians(tr->rotation_deg.x);
+                    const vec3 fwd{-std::sin(y) * std::cos(p), std::sin(p),
+                                   -std::cos(y) * std::cos(p)};
+                    target = eye + fwd;
+                }
+            }
             break;
         }
     }
@@ -1165,6 +1239,7 @@ bool Engine::run_frame(f32 time_sec, const script::FrameOutput *frame_out,
             render::CubeRenderDesc desc;
             desc.lightmaps = &cube_lightmaps_;
             desc.lightmap_textures = &cube_lm_textures_;
+            if (!cube_slot_textures_.empty()) desc.slot_textures = &cube_slot_textures_;
             if (!cube_dir_textures_.empty()) desc.direction_textures = &cube_dir_textures_;
             desc.pvs = pvs_flag > 0.5f ? cube_pvs_.get() : nullptr;
             desc.visibility = occ_flag > 0.5f ? visibility_.get() : nullptr;
@@ -1237,6 +1312,46 @@ bool Engine::run_frame(f32 time_sec, const script::FrameOutput *frame_out,
     return ok;
 }
 
+bool Engine::render_scene_view(const SceneViewDesc &desc, u32 width, u32 height)
+{
+    OCTA_SHADOW_CALL();
+    if (!graphics_ready_ || !device_ || !scene_manager_ || width == 0 || height == 0)
+        return false;
+    scene::Scene *sc = desc.scene.empty()
+        ? scene_manager_->active()
+        : scene_manager_->find_scene(desc.scene);
+    if (!sc) return false;
+    if (desc.near_z <= 0.0f || desc.far_z <= desc.near_z || desc.fov_deg <= 0.0f) return false;
+    const f32 aspect = static_cast<f32>(width) / static_cast<f32>(height);
+    const mat4 proj = mat4::perspective(radians(desc.fov_deg), aspect, desc.near_z, desc.far_z);
+    const mat4 view = mat4::look_at(desc.eye, desc.target, {0.0f, 1.0f, 0.0f});
+    world::Frustum frustum;
+    frustum.set_from_view_proj(proj * view);
+    std::vector<scene::RenderItem> items;
+    sc->build_render_list(frustum, desc.eye, items);
+    if (desc.clear_depth_first) {
+        device_->bind_framebuffer(kInvalidHandle);
+        device_->clear_depth();
+    }
+    device_->bind_framebuffer(kInvalidHandle);
+    device_->set_viewport(0, 0, width, height);
+    bool ok = render::render_scene_items(*device_, *sc, items, proj * view, mesh_pipelines_);
+    if (desc.render_instances) {
+        f32 instance_max_dist = 0.0f;
+        config_.get_float("render.instance_max_distance", instance_max_dist);
+        scene::InstanceBatchCull icull;
+        icull.frustum = &frustum;
+        icull.eye = desc.eye;
+        icull.max_distance = instance_max_dist;
+        std::vector<scene::InstanceBatch> batches;
+        sc->build_instance_batches(batches, &icull);
+        ok = render::render_instance_batches(*device_, *sc, batches, proj * view,
+                                             mesh_pipelines_) &&
+             ok;
+    }
+    return ok;
+}
+
 void Engine::shutdown()
 {
     hot_reload_.clear();
@@ -1251,6 +1366,7 @@ void Engine::shutdown()
         }
         destroy_textures(*device_, cube_lm_textures_);
         destroy_textures(*device_, cube_dir_textures_);
+        cube_slot_textures_.clear();
         for (rhi::GpuTimerHandle &t : frame_timers_) {
             if (t != kInvalidHandle) {
                 device_->destroy_gpu_timer(t);

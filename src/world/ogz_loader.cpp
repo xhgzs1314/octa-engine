@@ -124,18 +124,18 @@ bool load_cube(BinaryReader &r, OgzMap &out, u32 level,
         }
     } else {
         if (octsav & 0x40) {
-            if (!r.read_u16(material)) return false;
+            // v32: 1 字节旧 material（convertoldmaterial）；v33+: 2 字节
+            if (out.version <= 32) {
+                u8 m = 0;
+                if (!r.read_u8(m)) return false;
+                material = m;
+            } else {
+                if (!r.read_u16(material)) return false;
+            }
         }
-        if (out.version >= 20 && (octsav & 0x80)) {
+        if (octsav & 0x80) {
             u8 merged = 0;
             if (!r.read_u8(merged)) return false;
-            if (merged & 0x80) {
-                u8 mask = 0;
-                if (!r.read_u8(mask)) return false;
-                for (int f = 0; f < 6; ++f) {
-                    if ((mask & (1 << f)) && !r.skip(8)) return false;  // mergecompat: 4*u16
-                }
-            }
         }
         if (octsav & 0x20) {  // 曲面/细分顶点数据：按字段长度跳过
             u8 surfmask = 0, totalverts = 0;
@@ -206,7 +206,21 @@ bool load_cube(BinaryReader &r, OgzMap &out, u32 level,
         else node.kind = CubeKind::Solid;
     }
     node.material = tex[0];
-    if (!out.world.set_node(level, ox, oy, oz, node)) return false;
+    // ogz 为 Z-up，引擎 CubeWorld 为 Y-up：刚体旋转 (x,y,z)->(x,z,E-1-y)
+    // 面索引同步重排：+Y<=-Z(+Z ogz), -Y<=-Z(-Z ogz), +Z<=-Y, -Z<=+Y
+    {
+        const int remap[6] = {0, 1, 4, 5, 3, 2};  // engine face -> ogz face
+        std::array<u32, 6> lm_id = node.face_lm_id;
+        std::array<std::array<vec2, 4>, 6> cuv = node.face_corner_uv;
+        std::array<bool, 6> has = node.face_has_uv;
+        for (int f = 0; f < 6; ++f) {
+            node.face_lm_id[f] = lm_id[remap[f]];
+            node.face_corner_uv[f] = cuv[remap[f]];
+            node.face_has_uv[f] = has[remap[f]];
+        }
+    }
+    const i32 z_new = static_cast<i32>(out.world.extent()) - oy - static_cast<i32>(size);
+    if (!out.world.set_node(level, ox, oz, z_new, node)) return false;
     if (node.kind == CubeKind::Solid) ++out.solid_cubes;
     else if (node.kind == CubeKind::Water) ++out.water_cubes;
     return true;
@@ -372,9 +386,9 @@ bool load_ogz(const std::vector<u8> &bytes, OgzMap &out)
 
     for (i32 i = 0; i < numents; ++i) {
         OgzEntity e;
-        i32 px = 0, py = 0, pz = 0;
-        if (!r.read_i32(px) || !r.read_i32(py) || !r.read_i32(pz)) return false;
-        e.position = {static_cast<f32>(px), static_cast<f32>(py), static_cast<f32>(pz)};
+        f32 px = 0, py = 0, pz = 0;
+        if (!r.read_f32(px) || !r.read_f32(py) || !r.read_f32(pz)) return false;
+        e.position = {px, pz, static_cast<f32>(out.world.extent()) - 1.0f - py};
         for (int k = 0; k < 5; ++k) {
             i16 a = 0;
             if (!r.read_i16(a)) return false;

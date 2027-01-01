@@ -66,7 +66,77 @@ public:
     u32 height_ = 0;
     bool vsync = true;
     bool should_close_ = false;
+    bool pointer_lock_wanted_ = false;
+    bool pointer_lock_engaged_ = false;
+    bool cursor_hidden_ = false;
+    bool lock_captured_ = false;
     InputState input_;
+
+    void clip_and_center_cursor()
+    {
+        if (!hwnd) return;
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        if (client.right <= client.left || client.bottom <= client.top) return;
+        POINT tl{client.left, client.top};
+        POINT br{client.right, client.bottom};
+        ClientToScreen(hwnd, &tl);
+        ClientToScreen(hwnd, &br);
+        RECT clip{tl.x, tl.y, br.x, br.y};
+        ClipCursor(&clip);
+        POINT center{(tl.x + br.x) / 2, (tl.y + br.y) / 2};
+        SetCursorPos(center.x, center.y);
+    }
+
+    void engage_pointer_lock()
+    {
+        if (!hwnd || pointer_lock_engaged_) return;
+        if (!cursor_hidden_) {
+            ShowCursor(FALSE);
+            cursor_hidden_ = true;
+        }
+        if (GetCapture() != hwnd) {
+            SetCapture(hwnd);
+        }
+        lock_captured_ = true;
+        clipboard_skip_first_move_ = true;
+        clip_and_center_cursor();
+        pointer_lock_engaged_ = true;
+    }
+
+    void disengage_pointer_lock()
+    {
+        if (pointer_lock_engaged_) {
+            ClipCursor(nullptr);
+            if (lock_captured_ && GetCapture() == hwnd) ReleaseCapture();
+            pointer_lock_engaged_ = false;
+            lock_captured_ = false;
+        }
+        if (cursor_hidden_) {
+            ShowCursor(TRUE);
+            cursor_hidden_ = false;
+        }
+        clipboard_skip_first_move_ = false;
+        input_.invalidate_mouse_position();
+    }
+
+    bool clipboard_skip_first_move_ = false;
+    void notify_mouse_move_client(int x, int y)
+    {
+        if (!pointer_lock_engaged_) {
+            input_.on_mouse_move(static_cast<f32>(x), static_cast<f32>(y));
+            return;
+        }
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const int cx = (client.left + client.right) / 2;
+        const int cy = (client.top + client.bottom) / 2;
+        const int dx = x - cx;
+        const int dy = y - cy;
+        if (dx == 0 && dy == 0) return;
+        input_.on_mouse_delta(static_cast<f32>(dx), static_cast<f32>(dy));
+        clip_and_center_cursor();
+    }
 
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     {
@@ -98,6 +168,7 @@ public:
                     impl->width_ = w;
                     impl->height_ = h;
                 }
+                if (impl->pointer_lock_engaged_) impl->clip_and_center_cursor();
             }
             return 0;
         case WM_KEYDOWN:
@@ -109,7 +180,16 @@ public:
             if (impl) impl->input_.on_key_up(static_cast<int>(wparam & 0xFF));
             return 0;
         case WM_KILLFOCUS:
-            if (impl) impl->input_.reset();
+            if (impl) {
+                impl->input_.reset();
+                // 失焦时解除硬件锁定，保留意图，重新获焦后恢复
+                impl->disengage_pointer_lock();
+            }
+            return 0;
+        case WM_SETFOCUS:
+            if (impl && impl->pointer_lock_wanted_) {
+                impl->engage_pointer_lock();
+            }
             return 0;
         case WM_LBUTTONDOWN:
         case WM_RBUTTONDOWN:
@@ -118,7 +198,7 @@ public:
                 const int button = (msg == WM_LBUTTONDOWN) ? 0 : ((msg == WM_RBUTTONDOWN) ? 1 : 2);
                 impl->input_.on_mouse_button_down(button);
                 SetFocus(hwnd);
-                SetCapture(hwnd);
+                if (!impl->pointer_lock_engaged_) SetCapture(hwnd);
             }
             return 0;
         }
@@ -128,15 +208,15 @@ public:
             if (impl) {
                 const int button = (msg == WM_LBUTTONUP) ? 0 : ((msg == WM_RBUTTONUP) ? 1 : 2);
                 impl->input_.on_mouse_button_up(button);
-                ReleaseCapture();
+                if (!impl->pointer_lock_engaged_) ReleaseCapture();
             }
             return 0;
         }
         case WM_MOUSEMOVE:
             if (impl) {
-                const f32 x = static_cast<f32>(static_cast<short>(LOWORD(lparam)));
-                const f32 y = static_cast<f32>(static_cast<short>(HIWORD(lparam)));
-                impl->input_.on_mouse_move(x, y);
+                const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
+                const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+                impl->notify_mouse_move_client(x, y);
             }
             return 0;
         case WM_MOUSEWHEEL:
@@ -156,6 +236,8 @@ public:
     void swap_buffers() override;
     bool make_context_current() override;
     bool set_vsync(bool enabled) override;
+    bool set_pointer_lock(bool enabled) override;
+    bool pointer_locked() const override;
     u32 width() const override;
     u32 height() const override;
     bool should_close() const override;
@@ -329,6 +411,8 @@ bool Win32WindowBackend::create(const WindowDesc &desc)
 
 void Win32WindowBackend::destroy()
 {
+    disengage_pointer_lock();
+    pointer_lock_wanted_ = false;
     if (hglrc) {
         wglMakeCurrent(nullptr, nullptr);
         wglDeleteContext(hglrc);
@@ -384,6 +468,27 @@ bool Win32WindowBackend::set_vsync(bool enabled)
     vsync = enabled;
     if (!swap_interval) return false;
     return swap_interval(enabled ? 1 : 0) != FALSE;
+}
+
+bool Win32WindowBackend::set_pointer_lock(bool enabled)
+{
+    if (!hwnd) return false;
+    if (enabled) {
+        pointer_lock_wanted_ = true;
+        if (!pointer_lock_engaged_) {
+            SetFocus(hwnd);
+            engage_pointer_lock();
+        }
+        return pointer_lock_engaged_;
+    }
+    pointer_lock_wanted_ = false;
+    disengage_pointer_lock();
+    return true;
+}
+
+bool Win32WindowBackend::pointer_locked() const
+{
+    return pointer_lock_engaged_;
 }
 
 u32 Win32WindowBackend::width() const { return width_; }
@@ -472,6 +577,16 @@ bool Window::make_context_current()
 bool Window::set_vsync(bool enabled)
 {
     return impl_ && impl_->active() ? impl_->active()->set_vsync(enabled) : false;
+}
+
+bool Window::set_pointer_lock(bool enabled)
+{
+    return impl_ && impl_->active() ? impl_->active()->set_pointer_lock(enabled) : false;
+}
+
+bool Window::pointer_locked() const
+{
+    return impl_ && impl_->active() ? impl_->active()->pointer_locked() : false;
 }
 
 u32 Window::width() const { return impl_ && impl_->active() ? impl_->active()->width() : 0; }

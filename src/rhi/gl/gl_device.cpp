@@ -1566,6 +1566,19 @@ public:
         check_gl_error("clear");
     }
 
+    bool clear_depth() override
+    {
+        if (!initialized_) return false;
+        gl::GLFunctions &api = gl::gl();
+        // glClear 受深度写掩码影响；先强制打开，清完恢复当前管线状态
+        api.DepthMask(GL_TRUE);
+        api.Clear(GL_DEPTH_BUFFER_BIT);
+        if (slot_alive(pipelines_, current_pipeline_)) {
+            apply_pipeline_state(pipelines_[current_pipeline_ - 1]);
+        }
+        return check_gl_error("clear_depth");
+    }
+
     void bind_pipeline(PipelineHandle h) override
     {
         if (!initialized_) return;

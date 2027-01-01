@@ -28,6 +28,8 @@ public:
     void clear();
 
     bool exists(const std::string &virtual_path) const;
+    // 仅解析命中的挂载信息（不读取内容）；resolved 输出实际命中的挂载路径+虚拟路径
+    bool resolve(const std::string &virtual_path, std::string &resolved) const;
     // 返回解压后的文件内容；resolved 输出实际命中的挂载路径+虚拟路径
     bool read_file(const std::string &virtual_path, std::vector<u8> &out,
                    std::string *resolved = nullptr) const;

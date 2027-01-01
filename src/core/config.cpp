@@ -56,6 +56,47 @@ const ConfigRegistry::Var *ConfigRegistry::find(const char *name) const
     return nullptr;
 }
 
+namespace {
+
+std::string format_num(VarType type, f64 value)
+{
+    char buf[64];
+    if (type == VarType::Int) {
+        std::snprintf(buf, sizeof(buf), "%d", static_cast<i32>(value));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.9g", value);
+    }
+    return std::string(buf);
+}
+
+bool parse_bool_text(const std::string &value, bool &out, bool allow_numeric = true)
+{
+    std::string s = value;
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (s == "true" || s == "yes" || s == "on" || (allow_numeric && s == "1")) {
+        out = true;
+        return true;
+    }
+    if (s == "false" || s == "no" || s == "off" || (allow_numeric && s == "0")) {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+bool parse_numeric_text(const std::string &text, f64 &out)
+{
+    char *end = nullptr;
+    const f64 v = std::strtod(text.c_str(), &end);
+    while (end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (!end || *end != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+}  // namespace
+
 bool ConfigRegistry::register_var(const VarDesc &desc)
 {
     if (!desc.name || !*desc.name) {
@@ -69,44 +110,36 @@ bool ConfigRegistry::register_var(const VarDesc &desc)
     Var v;
     v.desc = desc;
     v.name = desc.name;
+    v.default_str = desc.default_str ? desc.default_str : "";
     if (desc.type == VarType::String) {
-        v.str_value = desc.default_str ? desc.default_str : "";
+        v.str_value = v.default_str;
         v.num_value = 0.0;
     } else {
         v.num_value = desc.default_num;
-        char buf[64];
-        if (desc.type == VarType::Int) {
-            std::snprintf(buf, sizeof(buf), "%d", static_cast<i32>(desc.default_num));
-        } else {
-            std::snprintf(buf, sizeof(buf), "%.9g", desc.default_num);
-        }
-        v.str_value = buf;
+        v.str_value = format_num(desc.type, desc.default_num);
     }
     vars_.push_back(std::move(v));
     return true;
 }
 
-bool ConfigRegistry::register_dynamic(const char *name, const char *value)
+bool ConfigRegistry::register_dynamic(const char *name, const char *value, VarFlags flags)
 {
-    if (find(name)) return false;
     if (!name || !*name) return false;
     const std::string text = value ? value : "";
-    std::string lower = text;
-    std::transform(lower.begin(), lower.end(), lower.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (find(name)) return false;
     VarDesc d{};
     d.name = name;
-    d.flags = VarFlags::Dynamic;
-    if (lower == "true" || lower == "false" || lower == "yes" || lower == "no" ||
-        lower == "on" || lower == "off") {
+    d.flags = flags | VarFlags::Dynamic;
+    bool bval = false;
+    if (parse_bool_text(text, bval, false)) {
         d.type = VarType::Bool;
-        d.default_num = (lower == "true" || lower == "yes" || lower == "on") ? 1.0 : 0.0;
+        d.default_num = bval ? 1.0 : 0.0;
         d.min_val = 0.0;
         d.max_val = 1.0;
-    } else if (!text.empty() && text.find_first_of(" \t\n\r\"'") == std::string::npos) {
-        char *end = nullptr;
-        const f64 fv = std::strtod(text.c_str(), &end);
-        if (end && *end == '\0' && std::isfinite(fv)) {
+    } else {
+        f64 fv = 0.0;
+        if (!text.empty() && text.find_first_of(" \t\n\r\"'") == std::string::npos &&
+            parse_numeric_text(text, fv)) {
             const bool is_int = text.find_first_of(".eE") == std::string::npos;
             d.type = is_int ? VarType::Int : VarType::Float;
             d.default_num = fv;
@@ -116,11 +149,161 @@ bool ConfigRegistry::register_dynamic(const char *name, const char *value)
             d.type = VarType::String;
             d.default_str = text.c_str();
         }
-    } else {
-        d.type = VarType::String;
-        d.default_str = text.c_str();
     }
-    return register_var(d);
+    return register_dynamic_desc(std::move(d), text);
+}
+
+bool ConfigRegistry::register_dynamic(const char *name, VarType type,
+                                      const char *default_value, f64 min_val, f64 max_val,
+                                      VarFlags flags)
+{
+    if (!name || !*name) {
+        log(LogLevel::Error, "config: register_dynamic requires a name");
+        return false;
+    }
+    const std::string text = default_value ? default_value : "";
+    VarDesc d{};
+    d.name = name;
+    d.type = type;
+    d.flags = flags | VarFlags::Dynamic;
+    d.min_val = min_val;
+    d.max_val = max_val;
+    if (type == VarType::String) {
+        d.default_str = text.c_str();
+        d.min_val = 0.0;
+        d.max_val = 0.0;
+    } else if (type == VarType::Bool) {
+        bool b = false;
+        if (!parse_bool_text(text, b) && !text.empty()) {
+            log(LogLevel::Error, "config: dynamic bool '%s' invalid default '%s'", name,
+                text.c_str());
+            return false;
+        }
+        d.default_num = b ? 1.0 : 0.0;
+        if (min_val == -1e30 && max_val == 1e30) { d.min_val = 0.0; d.max_val = 1.0; }
+    } else {
+        f64 fv = 0.0;
+        if (!text.empty() && !parse_numeric_text(text, fv)) {
+            log(LogLevel::Error, "config: dynamic %s '%s' invalid default '%s'", name,
+                type == VarType::Int ? "int" : "float", text.c_str());
+            return false;
+        }
+        if (type == VarType::Int) fv = static_cast<f64>(static_cast<i32>(fv));
+        if (fv < d.min_val || fv > d.max_val) {
+            log(LogLevel::Error, "config: dynamic '%s' default out of range", name);
+            return false;
+        }
+        d.default_num = fv;
+    }
+    return register_dynamic_desc(std::move(d), text);
+}
+
+bool ConfigRegistry::register_dynamic_desc(VarDesc desc, const std::string &default_text)
+{
+    Var *existing = find(desc.name);
+    if (existing && !has_flag(existing->desc.flags, VarFlags::Dynamic)) {
+        // 非动态变量不可被动态注册覆盖；保持既有行为
+        return false;
+    }
+    VarDesc stored = desc;
+    stored.name = nullptr;  // Var::name 持有名称；避免外部临时指针悬垂
+    const std::string name_str = desc.name ? desc.name : "";
+    if (!existing) {
+        Var v;
+        v.desc = stored;
+        v.name = name_str;
+        v.default_str = desc.type == VarType::String
+            ? (desc.default_str ? desc.default_str : "")
+            : (desc.type == VarType::Bool
+                   ? (desc.default_num != 0.0 ? "true" : "false")
+                   : format_num(desc.type, desc.default_num));
+        if (desc.type == VarType::String) {
+            v.str_value = v.default_str;
+            v.num_value = 0.0;
+        } else if (desc.type == VarType::Bool) {
+            v.num_value = desc.default_num;
+            v.str_value = v.default_str;
+        } else {
+            v.num_value = desc.default_num;
+            v.str_value = format_num(desc.type, desc.default_num);
+        }
+        (void)default_text;
+        vars_.push_back(std::move(v));
+        return true;
+    }
+
+    // 已存在的动态变量：允许升级类型/范围/标志；尽力保留兼容的当前值
+    Var &v = *existing;
+    const VarType old_type = v.desc.type;
+    const std::string old_str = v.str_value;
+    const f64 old_num = v.num_value;
+    const bool old_persist = has_flag(v.desc.flags, VarFlags::Persist);
+    VarFlags new_flags = stored.flags | VarFlags::Dynamic;
+    if (old_persist) new_flags = new_flags | VarFlags::Persist;
+    stored.flags = new_flags;
+
+    // 求升级后的值：优先把旧文本按新类型解析，失败则退回新默认
+    f64 new_num = 0.0;
+    std::string new_str;
+    bool have_value = false;
+    if (old_type == desc.type) {
+        new_num = old_num;
+        new_str = old_str;
+        have_value = desc.type == VarType::String ? true : (old_num >= desc.min_val && old_num <= desc.max_val);
+    } else if (desc.type == VarType::String) {
+        new_str = old_str;
+        new_num = 0.0;
+        have_value = true;
+    } else if (desc.type == VarType::Bool) {
+        bool b = false;
+        if (parse_bool_text(old_str, b)) {
+            new_num = b ? 1.0 : 0.0;
+            new_str = b ? "true" : "false";
+            have_value = true;
+        }
+    } else {
+        f64 parsed = 0.0;
+        bool parsed_ok = false;
+        if (old_type == VarType::Bool) {
+            parsed = old_num;  // true/false -> 1/0，保留布尔配置值
+            parsed_ok = true;
+        } else {
+            parsed_ok = parse_numeric_text(old_str, parsed);
+        }
+        if (parsed_ok) {
+            if (desc.type == VarType::Int) parsed = static_cast<f64>(static_cast<i32>(parsed));
+            if (parsed >= desc.min_val && parsed <= desc.max_val) {
+                new_num = parsed;
+                new_str = format_num(desc.type, parsed);
+                have_value = true;
+            }
+        }
+    }
+    if (!have_value) {
+        if (desc.type == VarType::String) {
+            new_str = stored.default_str ? stored.default_str : "";
+            new_num = 0.0;
+        } else if (desc.type == VarType::Bool) {
+            new_num = stored.default_num;
+            new_str = stored.default_num != 0.0 ? "true" : "false";
+        } else {
+            new_num = stored.default_num;
+            new_str = format_num(desc.type, stored.default_num);
+        }
+    }
+
+    v.desc = stored;
+    v.default_str = desc.type == VarType::String
+        ? (desc.default_str ? desc.default_str : "")
+        : (desc.type == VarType::Bool
+               ? (stored.default_num != 0.0 ? "true" : "false")
+               : format_num(desc.type, stored.default_num));
+    const bool changed = v.str_value != new_str ||
+                         (desc.type != VarType::String && v.num_value != new_num);
+    v.str_value = new_str;
+    v.num_value = new_num;
+    if (changed && v.desc.on_change) notify_change(v);
+    return true;
 }
 
 bool ConfigRegistry::is_dynamic(const char *name) const
@@ -143,17 +326,12 @@ bool ConfigRegistry::reset_to_default(const char *name)
     const std::string old_str = v->str_value;
     const f64 old_num = v->num_value;
     if (v->desc.type == VarType::String) {
-        v->str_value = v->desc.default_str ? v->desc.default_str : "";
+        v->str_value = v->default_str;
         v->num_value = 0.0;
     } else {
         v->num_value = v->desc.default_num;
-        v->str_value = (v->desc.type == VarType::Int)
-            ? std::to_string(static_cast<i32>(v->desc.default_num))
-            : [](f64 d) {
-                  char buf[64];
-                  std::snprintf(buf, sizeof(buf), "%.9g", d);
-                  return std::string(buf);
-              }(v->desc.default_num);
+        v->str_value = v->desc.type == VarType::Bool ? v->default_str
+                                                     : format_num(v->desc.type, v->desc.default_num);
     }
     if (v->str_value != old_str || v->num_value != old_num) notify_change(*v);
     return true;
@@ -170,17 +348,13 @@ u32 ConfigRegistry::reset_all(bool dynamic_only)
         const std::string old_str = v.str_value;
         const f64 old_num = v.num_value;
         if (v.desc.type == VarType::String) {
-            v.str_value = v.desc.default_str ? v.desc.default_str : "";
+            v.str_value = v.default_str;
             v.num_value = 0.0;
         } else {
             v.num_value = v.desc.default_num;
-            v.str_value = (v.desc.type == VarType::Int)
-                ? std::to_string(static_cast<i32>(v.desc.default_num))
-                : [](f64 d) {
-                      char buf[64];
-                      std::snprintf(buf, sizeof(buf), "%.9g", d);
-                      return std::string(buf);
-                  }(v.desc.default_num);
+            v.str_value = v.desc.type == VarType::Bool
+                ? v.default_str
+                : format_num(v.desc.type, v.desc.default_num);
         }
         if (v.str_value != old_str || v.num_value != old_num) ++changed;
     }
@@ -488,12 +662,15 @@ void ConfigRegistry::set_batch_persist(bool enabled)
     }
 }
 
-bool ConfigRegistry::write_cfg(const char *path) const
+bool ConfigRegistry::write_cfg(const char *path, bool include_dynamic) const
 {
     if (!path || !*path) return false;
     std::vector<const Var *> persist_vars;
     for (const auto &v : vars_) {
-        if (has_flag(v.desc.flags, VarFlags::Persist)) persist_vars.push_back(&v);
+        if (has_flag(v.desc.flags, VarFlags::Persist) ||
+            (include_dynamic && has_flag(v.desc.flags, VarFlags::Dynamic))) {
+            persist_vars.push_back(&v);
+        }
     }
     std::sort(persist_vars.begin(), persist_vars.end(),
         [](const Var *a, const Var *b) { return a->name < b->name; });

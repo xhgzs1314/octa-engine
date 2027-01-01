@@ -60,6 +60,7 @@ bool load_animated_mesh(AnimFormat fmt, const std::vector<u8> &bytes, AnimatedMe
         u32 frames = 0, verts = 0, tris = 0;
         if (!md2_info(bytes, frames, verts, tris)) return false;
         if (!load_md2(bytes, 0.0f, tmp.rest_mesh)) return false;
+        md2_clips(bytes, tmp.frame_clips);
         tmp.frame_count = frames;
         tmp.frame_fps = 10.0f;
         break;
@@ -103,8 +104,21 @@ bool sample_animated_mesh(const AnimatedMeshData &anim, const std::string &clip_
 {
     if (!anim.valid() || !std::isfinite(time)) return false;
     if (anim.format == AnimFormat::Md2) {
-        return load_md2(anim.bytes, time, out, anim.rest_mesh.vslots.empty()
-                                                  ? "md2" : anim.rest_mesh.vslots[0].name);
+        const std::string vslot = anim.rest_mesh.vslots.empty()
+            ? "md2" : anim.rest_mesh.vslots[0].name;
+        if (!anim.frame_clips.empty()) {
+            const FrameClip *clip = nullptr;
+            if (!clip_name.empty()) {
+                for (const FrameClip &c : anim.frame_clips) {
+                    if (c.name == clip_name) { clip = &c; break; }
+                }
+                if (!clip) return false;
+            } else {
+                clip = &anim.frame_clips.front();
+            }
+            return load_md2_clip(anim.bytes, *clip, time, out, vslot);
+        }
+        return load_md2(anim.bytes, time, out, vslot);
     }
     if (anim.format == AnimFormat::Md3) {
         return load_md3(anim.bytes, time, out);

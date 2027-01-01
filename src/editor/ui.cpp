@@ -5,6 +5,7 @@
 #include "core/utf8.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -215,17 +216,13 @@ void UiDrawList::clear()
     glyph_count = 0;
 }
 
-void UiDrawList::rect(f32 x, f32 y, f32 w, f32 h, const UiColor &c)
+void UiDrawList::emit_quad(f32 x0, f32 y0, f32 x1, f32 y1,
+                           f32 u0, f32 v0, f32 u1, f32 v1, const UiColor &c)
 {
-    // 实心白块：内置图集单元 64（col 0, row 4），动态图集保留左上角白块
-    const f32 u0 = font ? font->white_u0() : 0.0f / static_cast<f32>(kUiAtlasWidth);
-    const f32 v0 = font ? font->white_v0() : (4.0f * 8.0f) / static_cast<f32>(kUiAtlasHeight);
-    const f32 u1 = font ? font->white_u1() : 8.0f / static_cast<f32>(kUiAtlasWidth);
-    const f32 v1 = font ? font->white_v1() : (5.0f * 8.0f) / static_cast<f32>(kUiAtlasHeight);
-    const Vertex a{x, y, u0, v0, c.r, c.g, c.b, c.a};
-    const Vertex b{x + w, y, u1, v0, c.r, c.g, c.b, c.a};
-    const Vertex d{x + w, y + h, u1, v1, c.r, c.g, c.b, c.a};
-    const Vertex e{x, y + h, u0, v1, c.r, c.g, c.b, c.a};
+    const Vertex a{x0, y0, u0, v0, c.r, c.g, c.b, c.a};
+    const Vertex b{x1, y0, u1, v0, c.r, c.g, c.b, c.a};
+    const Vertex d{x1, y1, u1, v1, c.r, c.g, c.b, c.a};
+    const Vertex e{x0, y1, u0, v1, c.r, c.g, c.b, c.a};
     vertices.push_back(a);
     vertices.push_back(b);
     vertices.push_back(d);
@@ -233,6 +230,86 @@ void UiDrawList::rect(f32 x, f32 y, f32 w, f32 h, const UiColor &c)
     vertices.push_back(d);
     vertices.push_back(e);
     ++quad_count;
+}
+
+void UiDrawList::white_uv(f32 &u0, f32 &v0, f32 &u1, f32 &v1) const
+{
+    // 实心白块：内置图集单元 64（col 0, row 4），动态图集保留左上角白块
+    if (font && font->initialized()) {
+        u0 = font->white_u0();
+        v0 = font->white_v0();
+        u1 = font->white_u1();
+        v1 = font->white_v1();
+    } else {
+        u0 = 0.0f;
+        v0 = (4.0f * 8.0f) / static_cast<f32>(kUiAtlasHeight);
+        u1 = 8.0f / static_cast<f32>(kUiAtlasWidth);
+        v1 = (5.0f * 8.0f) / static_cast<f32>(kUiAtlasHeight);
+    }
+}
+
+void UiDrawList::rect(f32 x, f32 y, f32 w, f32 h, const UiColor &c)
+{
+    // 像素对齐：消除分数坐标采样带来的边缝与模糊
+    const f32 x0 = std::floor(x + 0.5f);
+    const f32 y0 = std::floor(y + 0.5f);
+    const f32 x1 = std::floor(x + w + 0.5f);
+    const f32 y1 = std::floor(y + h + 0.5f);
+    if (x1 <= x0 || y1 <= y0) return;
+    f32 u0, v0, u1, v1;
+    white_uv(u0, v0, u1, v1);
+    emit_quad(x0, y0, x1, y1, u0, v0, u1, v1, c);
+}
+
+void UiDrawList::rect_outline(f32 x, f32 y, f32 w, f32 h, f32 thickness, const UiColor &c)
+{
+    const f32 t = std::max(thickness, 0.5f);
+    if (w <= 0.0f || h <= 0.0f) return;
+    rect(x, y, w, t, c);
+    rect(x, y + h - t, w, t, c);
+    rect(x, y + t, t, std::max(0.0f, h - t * 2.0f), c);
+    rect(x + w - t, y + t, t, std::max(0.0f, h - t * 2.0f), c);
+}
+
+void UiDrawList::rounded_rect(f32 x, f32 y, f32 w, f32 h, f32 radius, const UiColor &c)
+{
+    if (w <= 0.0f || h <= 0.0f) return;
+    // 圆角掩码单元：圆盘锚定在单元右下角（u1,v1 为内角）
+    f32 mu0, mv0, mu1, mv1;
+    f32 mask_px;
+    if (font && font->initialized() && font->mask_uv(mu0, mv0, mu1, mv1)) {
+        mask_px = 32.0f;
+    } else {
+        mu0 = 96.0f / static_cast<f32>(kUiAtlasWidth);
+        mv0 = 32.0f / static_cast<f32>(kUiAtlasHeight);
+        mu1 = 112.0f / static_cast<f32>(kUiAtlasWidth);
+        mv1 = 48.0f / static_cast<f32>(kUiAtlasHeight);
+        mask_px = 16.0f;
+    }
+    const f32 x0 = std::floor(x + 0.5f);
+    const f32 y0 = std::floor(y + 0.5f);
+    const f32 x1 = std::floor(x + w + 0.5f);
+    const f32 y1 = std::floor(y + h + 0.5f);
+    f32 r = std::min(radius, mask_px);
+    r = std::min(r, std::min(x1 - x0, y1 - y0) * 0.5f);
+    if (r < 1.0f) {
+        rect(x, y, w, h, c);
+        return;
+    }
+    f32 wu0, wv0, wu1, wv1;
+    white_uv(wu0, wv0, wu1, wv1);
+    const f32 xi0 = x0 + r, yi0 = y0 + r, xi1 = x1 - r, yi1 = y1 - r;
+    // 中心 + 四边
+    emit_quad(xi0, yi0, xi1, yi1, wu0, wv0, wu1, wv1, c);
+    emit_quad(xi0, y0, xi1, yi0, wu0, wv0, wu1, wv1, c);
+    emit_quad(xi0, yi1, xi1, y1, wu0, wv0, wu1, wv1, c);
+    emit_quad(x0, yi0, xi0, yi1, wu0, wv0, wu1, wv1, c);
+    emit_quad(xi1, yi0, x1, yi1, wu0, wv0, wu1, wv1, c);
+    // 四角（按内角对 (u1,v1) 翻转 UV）
+    emit_quad(x0, y0, xi0, yi0, mu0, mv0, mu1, mv1, c);        // 左上
+    emit_quad(xi1, y0, x1, yi0, mu1, mv0, mu0, mv1, c);        // 右上
+    emit_quad(x0, yi1, xi0, y1, mu0, mv1, mu1, mv0, c);        // 左下
+    emit_quad(xi1, yi1, x1, y1, mu1, mv1, mu0, mv0, c);        // 右下
 }
 
 void UiDrawList::panel(const UiRect &r, const UiColor &fill, const UiColor &border, f32 border_px)
@@ -249,31 +326,20 @@ void UiDrawList::panel(const UiRect &r, const UiColor &fill, const UiColor &bord
 void UiDrawList::text(f32 x, f32 y, const char *text, const UiColor &c, f32 scale)
 {
     if (!text || scale <= 0.0f) return;
-    auto emit = [&](f32 gx, f32 gy, f32 gw, f32 gh,
-                    f32 u0, f32 v0, f32 u1, f32 v1) {
-        const Vertex a{gx, gy, u0, v0, c.r, c.g, c.b, c.a};
-        const Vertex b{gx + gw, gy, u1, v0, c.r, c.g, c.b, c.a};
-        const Vertex d{gx + gw, gy + gh, u1, v1, c.r, c.g, c.b, c.a};
-        const Vertex e{gx, gy + gh, u0, v1, c.r, c.g, c.b, c.a};
-        vertices.push_back(a);
-        vertices.push_back(b);
-        vertices.push_back(d);
-        vertices.push_back(a);
-        vertices.push_back(d);
-        vertices.push_back(e);
-        ++quad_count;
-        ++glyph_count;
-    };
     if (font && font->initialized()) {
+        // 按最终绘制尺寸原生光栅化，1:1 绘制 + 整数对位，无重采样模糊
+        const u32 px = font->pixel_size_for(scale);
         f32 pen_x = x;
         for (const char *p = text; *p;) {
             const u32 cp = utf8_decode(p);
-            const UiGlyph *g = font->glyph(cp);
+            const UiGlyph *g = font->glyph(cp, px);
             if (!g) continue;
-            emit(pen_x + g->offset_x * scale, y + g->offset_y * scale,
-                 std::max(0.5f, g->width * scale), std::max(0.5f, g->height * scale),
-                 g->u0, g->v0, g->u1, g->v1);
-            pen_x += g->advance * scale;
+            const f32 gx = std::floor(pen_x + g->offset_x + 0.5f);
+            const f32 gy = std::floor(y + g->offset_y + 0.5f);
+            emit_quad(gx, gy, gx + g->width, gy + g->height,
+                      g->u0, g->v0, g->u1, g->v1, c);
+            ++glyph_count;
+            pen_x += g->advance;
         }
         return;
     }
@@ -290,7 +356,10 @@ void UiDrawList::text(f32 x, f32 y, const char *text, const UiColor &c, f32 scal
         const f32 v0 = (static_cast<f32>(row) * 8.0f + 1.0f) / static_cast<f32>(kUiAtlasHeight);
         const f32 u1 = (static_cast<f32>(col) * 8.0f + 6.0f) / static_cast<f32>(kUiAtlasWidth);
         const f32 v1 = (static_cast<f32>(row) * 8.0f + 8.0f) / static_cast<f32>(kUiAtlasHeight);
-        emit(pen_x, y, gw, gh, u0, v0, u1, v1);
+        const f32 gx = std::floor(pen_x + 0.5f);
+        const f32 gy = std::floor(y + 0.5f);
+        emit_quad(gx, gy, gx + gw, gy + gh, u0, v0, u1, v1, c);
+        ++glyph_count;
         pen_x += advance;
     }
 }
@@ -327,6 +396,22 @@ void generate_ui_font_atlas(std::vector<u8> &pixels, u32 &width, u32 &height)
     // 实心白块单元 64（col 0, row 4）
     for (u32 y = 0; y < 8; ++y) {
         for (u32 x = 0; x < 8; ++x) put(x, 4 * 8 + y);
+    }
+    // 四分之一圆角掩码 (96,32)-(112,48)：圆盘锚定单元右下角，1px 平滑边缘
+    const f32 mcx = 112.0f, mcy = 48.0f, mr = 16.0f;
+    for (u32 y = 32; y < 48; ++y) {
+        for (u32 x = 96; x < 112; ++x) {
+            const f32 dx = static_cast<f32>(x) + 0.5f - mcx;
+            const f32 dy = static_cast<f32>(y) + 0.5f - mcy;
+            const f32 d = std::sqrt(dx * dx + dy * dy);
+            const f32 a = std::max(0.0f, std::min(1.0f, mr + 0.5f - d));
+            if (a <= 0.0f) continue;
+            u8 *p = &pixels[(static_cast<std::size_t>(y) * width + x) * 4];
+            p[0] = 255;
+            p[1] = 255;
+            p[2] = 255;
+            p[3] = static_cast<u8>(a * 255.0f + 0.5f);
+        }
     }
 }
 

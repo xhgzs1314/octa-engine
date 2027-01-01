@@ -28,7 +28,7 @@ inline UiRect ui_inset(const UiRect &r, f32 amount)
     return {r.x - amount, r.y - amount, r.w + amount * 2.0f, r.h + amount * 2.0f};
 }
 
-// 即时模式 2D 绘制列表：三角形列表；纯色用图集白块，文本用位图字形
+// 即时模式 2D 绘制列表：三角形列表；纯色用图集白块，文本按最终像素尺寸原生光栅化
 struct UiDrawList {
     struct Vertex {
         f32 x, y, u, v, r, g, b, a;
@@ -40,10 +40,17 @@ struct UiDrawList {
 
     void clear();
     void rect(f32 x, f32 y, f32 w, f32 h, const UiColor &c);
+    void rect_outline(f32 x, f32 y, f32 w, f32 h, f32 thickness, const UiColor &c);
+    void rounded_rect(f32 x, f32 y, f32 w, f32 h, f32 radius, const UiColor &c);
     void panel(const UiRect &r, const UiColor &fill, const UiColor &border, f32 border_px = 1.0f);
     void text(f32 x, f32 y, const char *text, const UiColor &c, f32 scale = 1.0f);
     f32 text_width(const char *text, f32 scale = 1.0f) const;
     u32 vertex_count() const { return static_cast<u32>(vertices.size()); }
+
+private:
+    void emit_quad(f32 x0, f32 y0, f32 x1, f32 y1,
+                   f32 u0, f32 v0, f32 u1, f32 v1, const UiColor &c);
+    void white_uv(f32 &u0, f32 &v0, f32 &u1, f32 &v1) const;
 };
 
 // 控件命中/点击状态（像素坐标，左上原点）

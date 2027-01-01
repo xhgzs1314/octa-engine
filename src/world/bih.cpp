@@ -175,6 +175,193 @@ bool Bih::raycast(const BihMeshView &mesh, const Ray &ray, f32 max_dist, BihCull
     return hit.hit;
 }
 
+namespace {
+
+vec3 closest_point_on_triangle(const vec3 &p, const vec3 &a, const vec3 &b, const vec3 &c)
+{
+    const vec3 ab = b - a;
+    const vec3 ac = c - a;
+    const vec3 ap = p - a;
+    const f32 d1 = ab.dot(ap);
+    const f32 d2 = ac.dot(ap);
+    if (d1 <= 0.0f && d2 <= 0.0f) return a;
+    const vec3 bp = p - b;
+    const f32 d3 = ab.dot(bp);
+    const f32 d4 = ac.dot(bp);
+    if (d3 >= 0.0f && d4 <= d3) return b;
+    const f32 vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+        const f32 v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+    const vec3 cp = p - c;
+    const f32 d5 = ab.dot(cp);
+    const f32 d6 = ac.dot(cp);
+    if (d6 >= 0.0f && d5 <= d6) return c;
+    const f32 vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+        const f32 w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+    const f32 va = d3 * d6 - d5 * d4;
+    if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+        const f32 denom = (d4 - d3) + (d5 - d6);
+        if (std::fabs(denom) < 1e-20f) return a;
+        const f32 w = (d4 - d3) / denom;
+        return b + (c - b) * w;
+    }
+    const f32 denom = va + vb + vc;
+    if (std::fabs(denom) < 1e-20f) return a;
+    const f32 inv = 1.0f / denom;
+    const f32 v = vb * inv;
+    const f32 w = vc * inv;
+    return a + ab * v + ac * w;
+}
+
+// 移动球体与三角面的保守推进求最早接触（dist 为球心位移）
+bool sweep_sphere_triangle(const vec3 &origin, const vec3 &dir, f32 radius, f32 max_dist,
+                           const vec3 &a, const vec3 &b, const vec3 &c,
+                           f32 &t_out, vec3 &point_out, vec3 &normal_out)
+{
+    const f32 tol = 1e-4f;
+    vec3 tri_n = (b - a).cross(c - a);
+    const f32 tri_len = tri_n.length();
+    if (tri_len > 1e-9f) tri_n = tri_n * (1.0f / tri_len);
+    f32 t = 0.0f;
+    for (int iter = 0; iter < 32; ++iter) {
+        const vec3 p = origin + dir * t;
+        const vec3 q = closest_point_on_triangle(p, a, b, c);
+        const vec3 diff = p - q;
+        const f32 dist = diff.length();
+        if (dist <= radius + tol) {
+            if (t > max_dist + tol) return false;
+            vec3 n = tri_n;
+            if (dist > 1e-6f) {
+                n = diff * (1.0f / dist);
+            } else if (n.dot(dir) > 0.0f) {
+                n = n * -1.0f;
+            }
+            const f32 approach = -dir.dot(n);
+            // 未朝表面推进（相切或远离）：不构成沿当前方向的接触，避免贴地水平移动被地面锁死
+            if (approach <= 1e-6f) return false;
+            t_out = t;
+            point_out = q;
+            normal_out = n;
+            return true;
+        }
+        const vec3 unit = diff * (1.0f / dist);
+        const f32 approach = -dir.dot(unit);
+        if (approach <= 1e-6f) return false;
+        f32 delta = (dist - radius) / approach;
+        if (delta < 1e-6f) delta = 1e-6f;
+        t += delta;
+        if (t > max_dist + tol) return false;
+    }
+    const vec3 p = origin + dir * t;
+    const vec3 q = closest_point_on_triangle(p, a, b, c);
+    const vec3 diff = p - q;
+    const f32 dist = diff.length();
+    if (dist <= radius + 5e-4f && t <= max_dist + tol) {
+        vec3 n = tri_n;
+        if (dist > 1e-6f) n = diff * (1.0f / dist);
+        else if (n.dot(dir) > 0.0f) n = n * -1.0f;
+        t_out = t;
+        point_out = q;
+        normal_out = n;
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+bool Bih::sphere_cast(const BihMeshView &mesh, const vec3 &origin, f32 radius, const vec3 &dir,
+                      f32 max_dist, BihCull cull, SphereCastHit &hit) const
+{
+    hit = SphereCastHit{};
+    if (nodes_.empty() || !mesh.indices || radius < 0.0f || max_dist < 0.0f) return false;
+    const f32 dlen = dir.length();
+    if (dlen < 1e-8f) return false;
+    const vec3 d = dir * (1.0f / dlen);
+    if (radius <= 1e-6f) {
+        BihHit rh;
+        if (!raycast(mesh, Ray{origin, d}, max_dist, cull, rh)) return false;
+        hit.hit = true;
+        hit.dist = rh.dist;
+        hit.tri_index = rh.tri_index;
+        hit.point = rh.point;
+        hit.normal = rh.normal;
+        return true;
+    }
+    const bool use_alpha = has_cull(cull, BihCull::Alpha) && mesh.alpha_mask != nullptr;
+    std::array<u32, kStackDepth> stack{};
+    u32 sp = 0;
+    stack[sp++] = 0;
+    bool found = false;
+    f32 best = max_dist;
+    vec3 best_point{};
+    vec3 best_normal{};
+    u32 best_tri = 0;
+    const Ray ray{origin, d};
+
+    while (sp > 0) {
+        const u32 idx = stack[--sp];
+        const Node &node = nodes_[idx];
+        Aabb eb = node_bounds_[idx];
+        eb.lo.x -= radius; eb.lo.y -= radius; eb.lo.z -= radius;
+        eb.hi.x += radius; eb.hi.y += radius; eb.hi.z += radius;
+        f32 t_box = 0.0f;
+        if (!ray_box_intersect(ray, eb, 0.0f, found ? best : max_dist, t_box)) continue;
+        if (node.leaf) {
+            const u32 begin = node.left_or_begin;
+            const u32 end = begin + node.right_or_count;
+            for (u32 i = begin; i < end; ++i) {
+                const TriInfo &ti = tris_[i];
+                Aabb tb = ti.bounds;
+                tb.lo.x -= radius; tb.lo.y -= radius; tb.lo.z -= radius;
+                tb.hi.x += radius; tb.hi.y += radius; tb.hi.z += radius;
+                if (!ray_box_intersect(ray, tb, 0.0f, found ? best : max_dist, t_box)) continue;
+                if (use_alpha && !mesh.alpha_mask(mesh, ti.index, mesh.alpha_user)) continue;
+                const u32 t3 = ti.index * 3;
+                const vec3 a = mesh.vertex(mesh.indices[t3 + 0]);
+                const vec3 b = mesh.vertex(mesh.indices[t3 + 1]);
+                const vec3 c = mesh.vertex(mesh.indices[t3 + 2]);
+                f32 t = 0.0f;
+                vec3 pt{}, n{};
+                if (!sweep_sphere_triangle(origin, d, radius, found ? best : max_dist,
+                                           a, b, c, t, pt, n)) {
+                    continue;
+                }
+                if (!found || t < best) {
+                    found = true;
+                    best = t;
+                    best_point = pt;
+                    best_normal = n;
+                    best_tri = ti.index;
+                }
+            }
+        } else {
+            const u32 left = node.left_or_begin;
+            const u32 right = node.right_or_count;
+            const bool near_left = node.axis == 0 ? d.x >= 0.0f
+                : (node.axis == 1 ? d.y >= 0.0f : d.z >= 0.0f);
+            const u32 near_node = near_left ? left : right;
+            const u32 far_node = near_left ? right : left;
+            if (sp + 2 <= kStackDepth) {
+                stack[sp++] = far_node;
+                stack[sp++] = near_node;
+            }
+        }
+    }
+    if (!found) return false;
+    hit.hit = true;
+    hit.dist = best;
+    hit.tri_index = best_tri;
+    hit.point = best_point;
+    hit.normal = best_normal;
+    return true;
+}
+
 bool Bih::may_intersect_sphere(const vec3 &center, f32 radius) const
 {
     if (!root_bounds_.valid()) return false;

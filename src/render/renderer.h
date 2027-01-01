@@ -221,6 +221,7 @@ struct CubeRenderDesc {
     const world::LightmapSet *lightmaps = nullptr;
     const std::vector<rhi::TextureHandle> *lightmap_textures = nullptr;
     const std::vector<rhi::TextureHandle> *direction_textures = nullptr;
+    const std::vector<rhi::TextureHandle> *slot_textures = nullptr;  // cube_mat_<id> 漫反射贴图
     const world::Pvs *pvs = nullptr;
     world::VisibilityScheduler *visibility = nullptr;
     u32 visibility_id_base = 0;

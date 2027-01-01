@@ -75,10 +75,20 @@ bool parse_joint_line(const std::string &line, Joint &j, vec3 &pos, Quat &rot)
     std::istringstream iss(line.substr(b + 1));
     if (!(iss >> j.parent)) return false;
     f32 vals[7];
-    if (!parse_paren_floats(line, 7, vals)) return false;
-    pos = {vals[0], vals[1], vals[2]};
-    rot = {vals[3], vals[4], vals[5], vals[6]};
-    return true;
+    if (parse_paren_floats(line, 7, vals)) {
+        pos = {vals[0], vals[1], vals[2]};
+        rot = Quat{vals[3], vals[4], vals[5], vals[6]}.normalize();
+        return true;
+    }
+    // 标准 MD5：joint 旋转仅存 xyz，w 由单位四元数推导
+    if (parse_paren_floats(line, 6, vals)) {
+        const f32 sq = vals[3] * vals[3] + vals[4] * vals[4] + vals[5] * vals[5];
+        const f32 w = sq < 1.0f ? std::sqrt(1.0f - sq) : 0.0f;
+        pos = {vals[0], vals[1], vals[2]};
+        rot = Quat{vals[3], vals[4], vals[5], w}.normalize();
+        return true;
+    }
+    return false;
 }
 
 std::vector<mat4> compute_bind_world(const Skeleton &skeleton, const std::vector<vec3> &pos,
@@ -280,9 +290,17 @@ bool parse_md5_anim_block(const std::vector<std::string> &lines, std::size_t sta
             ++i;
             for (; i < end && trim(lines[i]) != "}"; ++i) {
                 f32 vals[7];
-                if (!parse_paren_floats(lines[i], 7, vals)) return false;
-                base_t.push_back({vals[0], vals[1], vals[2]});
-                base_r.push_back({vals[3], vals[4], vals[5], vals[6]});
+                base_t.push_back({0.0f, 0.0f, 0.0f});
+                if (parse_paren_floats(lines[i], 7, vals)) {
+                    base_r.push_back({vals[3], vals[4], vals[5], vals[6]});
+                } else if (parse_paren_floats(lines[i], 6, vals)) {
+                    const f32 sq = vals[3] * vals[3] + vals[4] * vals[4] + vals[5] * vals[5];
+                    base_r.push_back({vals[3], vals[4], vals[5],
+                                      sq < 1.0f ? std::sqrt(1.0f - sq) : 0.0f});
+                } else {
+                    return false;
+                }
+                base_t.back() = {vals[0], vals[1], vals[2]};
             }
         } else if (line.rfind("frame ", 0) == 0) {
             if (i + 1 < end && trim(lines[i + 1]) == "{") ++i;

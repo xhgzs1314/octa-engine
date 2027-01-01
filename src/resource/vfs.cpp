@@ -371,6 +371,41 @@ bool Vfs::exists(const std::string &virtual_path) const
     return false;
 }
 
+bool Vfs::resolve(const std::string &virtual_path, std::string &resolved) const
+{
+    const std::string vpath = normalize_virtual_path(virtual_path);
+    resolved.clear();
+    if (vpath.empty()) return false;
+    for (const auto &m : impl_->mounts) {
+        if (m.kind == Impl::Kind::Dir) {
+            std::error_code ec;
+            const fs::path full = fs::path(m.path) / fs::path(vpath);
+            const std::string canon = fs::weakly_canonical(full, ec).string();
+            if (ec || canon.compare(0, m.path.size(), m.path) != 0 ||
+                (canon.size() != m.path.size() && canon[m.path.size()] != '\\' &&
+                 canon[m.path.size()] != '/') ||
+                !fs::is_regular_file(full, ec)) {
+                continue;
+            }
+            resolved = full.string();
+            return true;
+        } else if (m.kind == Impl::Kind::Zip) {
+            for (const auto &e : m.zip_entries) {
+                if (e.name == vpath) {
+                    resolved = m.path + "!" + e.name;
+                    return true;
+                }
+            }
+        } else if (m.kind == Impl::Kind::Gz) {
+            if (m.virtual_name == vpath) {
+                resolved = m.path + "!" + vpath;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool Vfs::read_file(const std::string &virtual_path, std::vector<u8> &out,
                     std::string *resolved) const
 {

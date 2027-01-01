@@ -43,7 +43,9 @@ private:
     std::unique_ptr<platform::FontRasterizer> rasterizer_;
 };
 
-// 动态 Unicode 字形图集：按 UTF-8 码点懒加载、缓存与自动扩容，不拥有 GPU 资源
+// 动态 Unicode 字形图集：按 (码点, 像素尺寸) 懒加载、缓存与自动扩容，不拥有 GPU 资源。
+// 每个字形按最终绘制像素尺寸原生光栅化，绘制 1:1 无重采样。
+// 图集头部保留两个固定单元：实心白块 (0,0)-(8,8)、四分之一圆角掩码 (8,0)-(40,32)。
 class UiFont {
 public:
     UiFont() = default;
@@ -57,6 +59,9 @@ public:
     void set_provider(std::unique_ptr<GlyphProvider> provider);
 
     const UiGlyph *glyph(u32 codepoint);
+    const UiGlyph *glyph(u32 codepoint, u32 pixel_size);
+    // scale 语义：scale=1 对应 em_height 像素；返回实际光栅化像素尺寸
+    u32 pixel_size_for(f32 scale) const;
     f32 text_width(const char *text, f32 scale = 1.0f);
     f32 line_height() const { return line_height_; }
     f32 em_height() const { return em_height_; }
@@ -73,6 +78,8 @@ public:
     f32 white_v0() const { return 1.0f / static_cast<f32>(atlas_h_); }
     f32 white_u1() const { return 7.0f / static_cast<f32>(atlas_w_); }
     f32 white_v1() const { return 7.0f / static_cast<f32>(atlas_h_); }
+    // 四分之一圆角掩码单元 UV：圆盘锚定在单元右下角（u1,v1 对应圆角内角）；未初始化返回 false
+    bool mask_uv(f32 &u0, f32 &v0, f32 &u1, f32 &v1) const;
 
 private:
     struct Cached {
@@ -80,16 +87,20 @@ private:
         UiGlyph g;
         std::vector<u8> alpha;
     };
-    bool insert(u32 codepoint, platform::GlyphBitmap bm);
+    static u64 cache_key(u32 codepoint, u32 pixel_size)
+    {
+        return (static_cast<u64>(pixel_size) << 32) | static_cast<u64>(codepoint);
+    }
+    bool insert(u32 codepoint, u32 pixel_size, platform::GlyphBitmap bm);
     bool grow(u32 need_w, u32 need_h);
     bool repack();
 
     std::unique_ptr<GlyphProvider> provider_;
-    std::unordered_map<u32, Cached> cache_;
+    std::unordered_map<u64, Cached> cache_;
     std::vector<u8> atlas_;
     u32 atlas_w_ = 256;
     u32 atlas_h_ = 256;
-    u32 cursor_x_ = 9;
+    u32 cursor_x_ = 41;
     u32 cursor_y_ = 1;
     u32 row_h_ = 0;
     u32 atlas_version_ = 0;

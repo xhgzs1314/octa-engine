@@ -17,6 +17,9 @@ public:
     virtual void swap_buffers() = 0;
     virtual bool make_context_current() = 0;
     virtual bool set_vsync(bool enabled) = 0;
+    // 指针锁定（相对鼠标位移）；默认不支持，由平台后端覆盖
+    virtual bool set_pointer_lock(bool enabled) { (void)enabled; return false; }
+    virtual bool pointer_locked() const { return false; }
     virtual u32 width() const = 0;
     virtual u32 height() const = 0;
     virtual bool should_close() const = 0;
@@ -58,6 +61,9 @@ public:
     void swap_buffers();
     bool make_context_current();
     bool set_vsync(bool enabled);
+    // 指针锁定：隐藏光标、裁剪到客户区、鼠标回绕为相对位移；幂等
+    bool set_pointer_lock(bool enabled);
+    bool pointer_locked() const;
 
     u32 width() const;
     u32 height() const;

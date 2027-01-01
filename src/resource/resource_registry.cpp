@@ -34,6 +34,38 @@ bool read_disk_file(const std::string &path, std::vector<u8> &out)
     return true;
 }
 
+struct DiskStat {
+    u64 size = 0;
+    i64 mtime = 0;
+    bool valid = false;
+};
+
+DiskStat stat_disk(const std::string &path)
+{
+    DiskStat st;
+    if (path.empty()) return st;
+    std::error_code ec;
+    const fs::path p(path);
+    if (!fs::is_regular_file(p, ec)) return st;
+    const u64 size = fs::file_size(p, ec);
+    if (ec) return st;
+    const i64 mtime = static_cast<i64>(
+        fs::last_write_time(p, ec).time_since_epoch().count());
+    if (ec) return st;
+    st.size = size;
+    st.mtime = mtime;
+    st.valid = true;
+    return st;
+}
+
+u64 fingerprint_bytes_stat(const std::vector<u8> &bytes, const DiskStat &st)
+{
+    u64 h = fnv1a(bytes.data(), bytes.size());
+    h ^= st.size * 1099511628211ull;
+    h ^= static_cast<u64>(st.mtime) * 1099511628211ull;
+    return h;
+}
+
 }  // namespace
 
 ResourceRegistry::ResourceRegistry(rhi::Device &device, Vfs &vfs)
@@ -80,16 +112,25 @@ void ResourceRegistry::ensure_placeholder()
 u64 ResourceRegistry::file_fingerprint(const std::string &disk_path) const
 {
     if (disk_path.empty()) return 0;
-    std::error_code ec;
-    const fs::path p(disk_path);
-    if (!fs::is_regular_file(p, ec)) return 0;
     std::vector<u8> bytes;
     if (!read_disk_file(disk_path, bytes)) return 0;
-    u64 h = fnv1a(bytes.data(), bytes.size());
-    h ^= static_cast<u64>(fs::file_size(p, ec)) * 1099511628211ull;
-    h ^= static_cast<u64>(fs::last_write_time(p, ec).time_since_epoch().count()) *
-         1099511628211ull;
-    return h;
+    const DiskStat st = stat_disk(disk_path);
+    if (!st.valid) return 0;
+    return fingerprint_bytes_stat(bytes, st);
+}
+
+bool ResourceRegistry::resolve_mesh_key(const std::string &name, std::string &key) const
+{
+    if (meshes_.find(name) != meshes_.end()) {
+        key = name;
+        return true;
+    }
+    auto alias = mesh_aliases_.find(name);
+    if (alias != mesh_aliases_.end() && meshes_.find(alias->second) != meshes_.end()) {
+        key = alias->second;
+        return true;
+    }
+    return false;
 }
 
 bool ResourceRegistry::load_texture_bytes(TextureResource &res, const std::vector<u8> &bytes,
@@ -124,8 +165,25 @@ bool ResourceRegistry::load_mesh_bytes(MeshResource &res, const std::vector<u8> 
     new_vbo = kInvalidHandle;
     new_ibo = kInvalidHandle;
     MeshData cpu;
-    if (!load_obj(bytes, cpu)) {
+    std::shared_ptr<const BspData> bsp;
+    const bool is_bsp = res.vfs_path.size() >= 4 &&
+                        res.vfs_path.compare(res.vfs_path.size() - 4, 4, ".bsp") == 0;
+    if (is_bsp) {
+        std::unique_ptr<BspData> parsed(new BspData());
+        std::string err;
+        if (!load_bsp(bytes.data(), bytes.size(), *parsed, err)) {
+            log(LogLevel::Error, "resource: failed to parse bsp '%s': %s", res.vfs_path.c_str(),
+                err.c_str());
+            return false;
+        }
+        cpu = std::move(parsed->geometry);
+        bsp = std::move(parsed);
+    } else if (!load_obj(bytes, cpu)) {
         log(LogLevel::Error, "resource: failed to parse mesh '%s'", res.vfs_path.c_str());
+        return false;
+    }
+    if (!cpu.valid()) {
+        log(LogLevel::Error, "resource: mesh '%s' has no geometry", res.vfs_path.c_str());
         return false;
     }
     rhi::BufferDesc vbo_desc;
@@ -161,6 +219,50 @@ bool ResourceRegistry::load_mesh_bytes(MeshResource &res, const std::vector<u8> 
     }
     res.cpu = std::move(cpu);
     res.bih = std::move(bih);
+    res.bsp = std::move(bsp);
+    return true;
+}
+
+bool ResourceRegistry::register_texture_pixels(const std::string &name, const ImageData &image,
+                                               rhi::TextureFilter min_filter,
+                                               rhi::TextureFilter mag_filter,
+                                               rhi::TextureWrap wrap_u, rhi::TextureWrap wrap_v)
+{
+    ensure_placeholder();
+    if (name.empty() || !image.valid()) return false;
+    auto it = textures_.find(name);
+    if (it != textures_.end() && !it->second.placeholder && it->second.handle != kInvalidHandle) {
+        return true;  // 已有有效纹理
+    }
+    rhi::TextureDesc desc;
+    desc.width = image.width;
+    desc.height = image.height;
+    desc.format = rhi::TextureFormat::RGBA8;
+    desc.min_filter = min_filter;
+    desc.mag_filter = mag_filter;
+    desc.wrap_u = wrap_u;
+    desc.wrap_v = wrap_v;
+    desc.generate_mipmaps = true;
+    desc.data = image.data.data();
+    const rhi::TextureHandle handle = device_.create_texture(desc);
+    if (handle == kInvalidHandle) {
+        log(LogLevel::Error, "resource: failed to upload pixels for texture '%s'", name.c_str());
+        return false;
+    }
+    TextureResource res;
+    res.name = name;
+    res.vfs_path = name;
+    res.handle = handle;
+    res.image = image;
+    res.min_filter = min_filter;
+    res.mag_filter = mag_filter;
+    res.wrap_u = wrap_u;
+    res.wrap_v = wrap_v;
+    if (it != textures_.end() && it->second.handle != kInvalidHandle &&
+        it->second.handle != placeholder_) {
+        device_.destroy_texture(it->second.handle);
+    }
+    textures_[name] = std::move(res);
     return true;
 }
 
@@ -199,7 +301,8 @@ const TextureResource *ResourceRegistry::get_or_load_texture(
     res.mag_filter = mag_filter;
     res.wrap_u = wrap_u;
     res.wrap_v = wrap_v;
-    res.fingerprint = file_fingerprint(res.disk_path);
+    const DiskStat tex_stat = stat_disk(res.disk_path);
+    res.fingerprint = fingerprint_bytes_stat(bytes, tex_stat);
     rhi::TextureHandle new_handle = kInvalidHandle;
     if (!load_texture_bytes(res, bytes, new_handle)) {
         log(LogLevel::Warn, "resource: texture '%s' decode failed, using placeholder",
@@ -226,31 +329,68 @@ const TextureResource *ResourceRegistry::get_or_load_texture(
 const MeshResource *ResourceRegistry::get_or_load_mesh(const std::string &name,
                                                         const std::string &vfs_path)
 {
-    std::vector<u8> bytes;
+    // 1) 同名/别名命中：仅 stat 一致即直接复用，不重复读盘、解析或上传
+    std::string key;
+    if (resolve_mesh_key(name, key)) {
+        MeshResource &res = meshes_[key];
+        if (res.disk_path.empty()) return &res;
+        const DiskStat st = stat_disk(res.disk_path);
+        if (!st.valid) return &res;
+        if (st.size == res.file_size && st.mtime == res.file_mtime) return &res;
+        if (!reload_mesh(key)) return &res;
+        return &res;
+    }
+
+    // 2) 不同请求名但同一 VFS 路径：解析到规范资源并建立别名
     std::string resolved;
-    if (!vfs_.read_file(vfs_path, bytes, &resolved)) {
+    if (!vfs_.resolve(vfs_path, resolved)) {
         log(LogLevel::Error, "resource: mesh '%s' (%s) not found", name.c_str(),
             vfs_path.c_str());
         return nullptr;
     }
-    const u64 fp = file_fingerprint(resolved.find('!') == std::string::npos ? resolved : "");
-    auto it = meshes_.find(name);
-    if (it != meshes_.end() && it->second.fingerprint == fp && fp != 0) return &it->second;
+    const bool packed = resolved.find('!') != std::string::npos;
+    const std::string disk_path = packed ? std::string() : resolved;
+    auto path_it = mesh_paths_.find(resolved);
+    if (path_it != mesh_paths_.end()) {
+        auto canon_it = meshes_.find(path_it->second);
+        if (canon_it != meshes_.end()) {
+            MeshResource &canon = canon_it->second;
+            if (!disk_path.empty()) {
+                const DiskStat st = stat_disk(disk_path);
+                if (st.valid && (st.size != canon.file_size || st.mtime != canon.file_mtime)) {
+                    if (!reload_mesh(path_it->second)) return nullptr;
+                }
+            }
+            mesh_aliases_[name] = path_it->second;
+            return &canon;
+        }
+    }
 
+    // 3) 首次载入：单次读盘 + 与 stat 合并的指纹
+    std::vector<u8> bytes;
+    std::string read_resolved;
+    if (!vfs_.read_file(vfs_path, bytes, &read_resolved)) {
+        log(LogLevel::Error, "resource: mesh '%s' (%s) not found", name.c_str(),
+            vfs_path.c_str());
+        return nullptr;
+    }
+    const std::string disk = read_resolved.find('!') == std::string::npos
+        ? read_resolved : std::string();
+    const DiskStat st = stat_disk(disk);
+    const u64 fp = fingerprint_bytes_stat(bytes, st);
     MeshResource res;
     res.name = name;
     res.vfs_path = vfs_path;
-    res.disk_path = resolved.find('!') == std::string::npos ? resolved : std::string();
+    res.disk_path = disk;
     res.fingerprint = fp;
+    res.file_size = st.size;
+    res.file_mtime = st.mtime;
     rhi::BufferHandle vbo = kInvalidHandle, ibo = kInvalidHandle;
     if (!load_mesh_bytes(res, bytes, vbo, ibo)) return nullptr;
     res.vbo = vbo;
     res.ibo = ibo;
-    if (it != meshes_.end()) {
-        device_.destroy_buffer(it->second.ibo);
-        device_.destroy_buffer(it->second.vbo);
-    }
     meshes_[name] = std::move(res);
+    mesh_paths_[read_resolved] = name;
     return &meshes_[name];
 }
 
@@ -264,7 +404,7 @@ const MaterialResource *ResourceRegistry::get_or_load_material(const std::string
     if (!slot.texture.empty()) {
         const TextureResource *tex = get_or_load_texture(slot.texture, slot.texture,
             rhi::TextureFilter::Linear, rhi::TextureFilter::Linear,
-            rhi::TextureWrap::Repeat, rhi::TextureWrap::ClampToEdge);
+            slot.wrap_u, slot.wrap_v);
         res.texture = tex ? tex->handle : placeholder_;
     }
     res.normal_map_name = slot.normal_map;
@@ -336,6 +476,8 @@ bool ResourceRegistry::upload_dynamic_mesh(const std::string &name, const MeshDa
 const AnimatedMeshResource *ResourceRegistry::get_or_load_animated_mesh(
     const std::string &name, const std::string &vfs_path)
 {
+    auto cached = animated_meshes_.find(name);
+    if (cached != animated_meshes_.end()) return &cached->second;
     std::vector<u8> bytes;
     std::string resolved;
     if (!vfs_.read_file(vfs_path, bytes, &resolved)) {
@@ -399,7 +541,9 @@ const TextureResource *ResourceRegistry::find_texture(const std::string &name) c
 
 const MeshResource *ResourceRegistry::find_mesh(const std::string &name) const
 {
-    auto it = meshes_.find(name);
+    std::string key;
+    if (!resolve_mesh_key(name, key)) return nullptr;
+    auto it = meshes_.find(key);
     return it == meshes_.end() ? nullptr : &it->second;
 }
 
@@ -425,7 +569,7 @@ bool ResourceRegistry::reload_texture(const std::string &name)
             name.c_str(), res.disk_path.c_str());
         return false;
     }
-    const u64 new_fp = file_fingerprint(res.disk_path);
+    const u64 new_fp = fingerprint_bytes_stat(bytes, stat_disk(res.disk_path));
     rhi::TextureHandle new_handle = kInvalidHandle;
     TextureResource candidate = res;
     if (!load_texture_bytes(candidate, bytes, new_handle)) {
@@ -456,13 +600,16 @@ bool ResourceRegistry::reload_texture(const std::string &name)
 
 bool ResourceRegistry::reload_mesh(const std::string &name)
 {
-    auto it = meshes_.find(name);
+    std::string key;
+    if (!resolve_mesh_key(name, key)) return false;
+    auto it = meshes_.find(key);
     if (it == meshes_.end()) return false;
     MeshResource &res = it->second;
     if (res.disk_path.empty()) return false;
     std::vector<u8> bytes;
     if (!read_disk_file(res.disk_path, bytes)) return false;
-    const u64 new_fp = file_fingerprint(res.disk_path);
+    const DiskStat st = stat_disk(res.disk_path);
+    const u64 new_fp = fingerprint_bytes_stat(bytes, st);
     MeshResource candidate = res;
     rhi::BufferHandle vbo = kInvalidHandle, ibo = kInvalidHandle;
     if (!load_mesh_bytes(candidate, bytes, vbo, ibo)) {
@@ -477,11 +624,13 @@ bool ResourceRegistry::reload_mesh(const std::string &name)
     res.vbo = vbo;
     res.ibo = ibo;
     res.fingerprint = new_fp;
+    res.file_size = st.size;
+    res.file_mtime = st.mtime;
     if (old_ibo != kInvalidHandle && old_ibo != ibo) device_.destroy_buffer(old_ibo);
     if (old_vbo != kInvalidHandle && old_vbo != vbo) device_.destroy_buffer(old_vbo);
     ++reload_count_;
     log(LogLevel::Info, "resource: reloaded mesh '%s' (%zu verts, %zu tris)",
-        name.c_str(), res.cpu.vertices.size(), res.cpu.indices.size() / 3);
+        res.name.c_str(), res.cpu.vertices.size(), res.cpu.indices.size() / 3);
     return true;
 }
 
@@ -515,6 +664,8 @@ void ResourceRegistry::clear()
         if (kv.second.vbo != kInvalidHandle) device_.destroy_buffer(kv.second.vbo);
     }
     meshes_.clear();
+    mesh_aliases_.clear();
+    mesh_paths_.clear();
     animated_meshes_.clear();
     for (auto &kv : textures_) {
         if (kv.second.handle != kInvalidHandle && kv.second.handle != placeholder_) {

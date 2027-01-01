@@ -1,12 +1,14 @@
 #pragma once
 
 #include "resource/animated_mesh.h"
+#include "resource/bsp_loader.h"
 #include "resource/image.h"
 #include "resource/obj_loader.h"
 #include "resource/vfs.h"
 #include "rhi/rhi.h"
 #include "world/bih.h"
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -36,7 +38,11 @@ struct MeshResource {
     rhi::BufferHandle vbo = kInvalidHandle;
     rhi::BufferHandle ibo = kInvalidHandle;
     world::Bih bih;
+    // .bsp 网格附带的解析数据（实体表/内嵌贴图）；其他格式为空
+    std::shared_ptr<const BspData> bsp;
     u64 fingerprint = 0;
+    u64 file_size = 0;
+    i64 file_mtime = 0;
 };
 
 struct MaterialResource {
@@ -72,12 +78,20 @@ public:
         rhi::TextureFilter mag_filter = rhi::TextureFilter::Linear,
         rhi::TextureWrap wrap_u = rhi::TextureWrap::Repeat,
         rhi::TextureWrap wrap_v = rhi::TextureWrap::ClampToEdge);
+    // 内存像素注册纹理原语（程序化纹理/BSP 内嵌贴图等无文件来源纹理）
+    bool register_texture_pixels(
+        const std::string &name, const ImageData &image,
+        rhi::TextureFilter min_filter = rhi::TextureFilter::Linear,
+        rhi::TextureFilter mag_filter = rhi::TextureFilter::Linear,
+        rhi::TextureWrap wrap_u = rhi::TextureWrap::Repeat,
+        rhi::TextureWrap wrap_v = rhi::TextureWrap::Repeat);
     const MeshResource *get_or_load_mesh(const std::string &name, const std::string &vfs_path);
     const MaterialResource *get_or_load_material(const std::string &name, const VSlot &slot);
     // 动画网格（MD2/MD3/MD5/IQM/SMD）：加载后同时注册为同名动态 MeshResource
     const AnimatedMeshResource *get_or_load_animated_mesh(const std::string &name,
                                                           const std::string &vfs_path);
-    // 采样一帧并更新同名动态网格的 CPU 数据与 GPU 缓冲
+    // 采样一帧并更新同名动态网格的 CPU 数据与 GPU 缓冲。
+    // time：骨骼格式为秒；MD2 等顶点关键帧格式为帧号（给了 clip 时为 clip 内相对帧号）
     bool update_animated_mesh(const std::string &name, const std::string &clip,
                               f32 time, bool dual_quat = true);
 
@@ -106,11 +120,15 @@ private:
     bool upload_dynamic_mesh(const std::string &name, const MeshData &frame);
     void ensure_placeholder();
     u64 file_fingerprint(const std::string &disk_path) const;
+    bool resolve_mesh_key(const std::string &name, std::string &key) const;
 
     rhi::Device &device_;
     Vfs &vfs_;
     std::unordered_map<std::string, TextureResource> textures_;
     std::unordered_map<std::string, MeshResource> meshes_;
+    // 同一 VFS 路径的别名：请求名 -> meshes_ 中的规范名（共享 CPU/GPU/BIH）
+    std::unordered_map<std::string, std::string> mesh_aliases_;
+    std::unordered_map<std::string, std::string> mesh_paths_;
     std::unordered_map<std::string, MaterialResource> materials_;
     std::unordered_map<std::string, AnimatedMeshResource> animated_meshes_;
     rhi::TextureHandle placeholder_ = kInvalidHandle;

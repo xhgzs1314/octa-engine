@@ -1460,6 +1460,8 @@ void main()
 {
     vec4 base = uHasTexture == 1 ? texture(uTexture, vUV) : vec4(1.0);
     vec3 lm = uHasLightmap == 1 ? texture(uLightmap, vLmUV).rgb : vec3(0.75);
+    // 内嵌 lightmap 通常较暗，抬升最小环境光保证可读性
+    lm = lm * 1.65 + vec3(0.10);
     float ndl = 0.9 + 0.1 * max(dot(normalize(vNormal), normalize(vec3(0.35, 0.8, 0.45))), 0.0);
     float dir_mod = 1.0;
     if (uHasDirection == 1) {
@@ -1790,7 +1792,14 @@ bool render_cube_world(rhi::Device &device, const world::CubeWorld &world,
         device.bind_sampler(0, kInvalidHandle);
         device.bind_sampler(1, kInvalidHandle);
         device.bind_sampler(2, kInvalidHandle);
-        device.bind_texture(0, kInvalidHandle);
+        rhi::TextureHandle diffuse = kInvalidHandle;
+        if (desc.slot_textures && sub.vslot_name.rfind("cube_mat_", 0) == 0) {
+            const int slot = std::atoi(sub.vslot_name.c_str() + 9);
+            if (slot >= 0 && static_cast<std::size_t>(slot) < desc.slot_textures->size()) {
+                diffuse = (*desc.slot_textures)[static_cast<std::size_t>(slot)];
+            }
+        }
+        device.bind_texture(0, diffuse);
         bool has_lm = false;
         if (pipe == pipes.cube_lit_lm && desc.lightmap_textures &&
             sub.atlas_id < desc.lightmap_textures->size()) {
@@ -1814,7 +1823,7 @@ bool render_cube_world(rhi::Device &device, const world::CubeWorld &world,
         device.set_uniform_mat4(pipe, "uMVP", view_proj.m);
         device.set_uniform_vec4(pipe, "uTint", 1.0f, 1.0f, 1.0f, 1.0f);
         device.set_uniform_f32(pipe, "uEmissive", 1.0f);
-        device.set_uniform_i32(pipe, "uHasTexture", 0);
+        device.set_uniform_i32(pipe, "uHasTexture", diffuse != kInvalidHandle ? 1 : 0);
         device.set_uniform_i32(pipe, "uTexture", 0);
         if (pipe == pipes.cube_lit_lm) {
             device.set_uniform_i32(pipe, "uHasLightmap", has_lm ? 1 : 0);
